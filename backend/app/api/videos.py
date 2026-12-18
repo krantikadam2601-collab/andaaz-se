@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, Form, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
 
 from app.api.dependencies import (
     get_processing_service,
@@ -61,10 +61,19 @@ async def upload_video(
 )
 def process_video(
     video_id: str,
+    interval_seconds: float | None = Query(
+        default=None,
+        gt=0.0,
+        le=60.0,
+        description="Optional frame sampling interval in seconds.",
+    ),
     processing_service: ProcessingService = Depends(get_processing_service),
 ) -> ProcessResponse:
-    """Trigger placeholder video/AI processing for an uploaded video."""
-    return processing_service.process_video(video_id)
+    """Run local video processing (FFmpeg + OpenCV) and generate placeholder transcript."""
+    return processing_service.process_video(
+        video_id,
+        interval_seconds=interval_seconds,
+    )
 
 
 @router.get("/status/{video_id}", response_model=StatusResponse)

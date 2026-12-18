@@ -41,3 +41,34 @@ class VisualEvidence(BaseModel):
     frame_id: str
     category: Literal["object", "gesture", "action", "scene", "text"]
     observation: str
+
+
+class SampledFrame(BaseModel):
+    """Metadata for a single sampled video frame stored locally."""
+
+    frame_id: str
+    frame_index: int = Field(ge=0)
+    timestamp: float = Field(ge=0.0, description="Timestamp in seconds.")
+    file_path: str
+
+
+class VideoMetadata(BaseModel):
+    """Extracted technical metadata for a processed video."""
+
+    duration_seconds: float = Field(ge=0.0)
+    fps: float = Field(gt=0.0)
+    width: int = Field(gt=0)
+    height: int = Field(gt=0)
+    frame_count: int = Field(ge=0)
+    has_audio: bool
+    audio_path: str | None = None
+    audio_sample_rate: int | None = None
+
+
+class VideoProcessingResult(BaseModel):
+    """Combined output from local FFmpeg + OpenCV video processing."""
+
+    video_id: str
+    output_dir: str
+    metadata: VideoMetadata
+    frames: list[SampledFrame] = Field(default_factory=list)

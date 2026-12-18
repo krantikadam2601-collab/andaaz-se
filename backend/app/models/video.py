@@ -1,8 +1,8 @@
 from datetime import datetime
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from app.models.common import VideoStatus
+from app.models.common import SampledFrame, VideoMetadata, VideoStatus
 
 
 class UploadResponse(BaseModel):
@@ -26,6 +26,9 @@ class ProcessResponse(BaseModel):
     progress_stage: str
     is_placeholder: bool = True
     message: str
+    output_dir: str | None = None
+    metadata: VideoMetadata | None = None
+    frame_count_sampled: int = 0
     updated_at: datetime
 
 
@@ -39,5 +42,8 @@ class StatusResponse(BaseModel):
     progress_stage: str
     is_placeholder: bool = True
     error: str | None = None
+    output_dir: str | None = None
+    metadata: VideoMetadata | None = None
+    sampled_frames: list[SampledFrame] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime

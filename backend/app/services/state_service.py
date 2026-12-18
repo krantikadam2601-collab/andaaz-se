@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from app.core.config import Settings
-from app.models.common import VideoStatus
+from app.models.common import VideoProcessingResult, VideoStatus
 from app.models.transcript import TranscriptResponse
 
 
@@ -40,6 +40,10 @@ class StateService(Protocol):
     ) -> dict[str, Any]: ...
 
     def save_transcript(self, video_id: str, transcript: TranscriptResponse) -> None: ...
+
+    def save_processing_result(
+        self, video_id: str, result: VideoProcessingResult
+    ) -> dict[str, Any]: ...
 
     def get_transcript(self, video_id: str) -> TranscriptResponse | None: ...
 
@@ -117,6 +121,20 @@ class LocalStateService:
             transcript.model_dump_json(indent=2),
             encoding="utf-8",
         )
+
+    def save_processing_result(
+        self, video_id: str, result: VideoProcessingResult
+    ) -> dict[str, Any]:
+        record = self.get_record(video_id)
+        if record is None:
+            raise KeyError(f"Video record '{video_id}' not found.")
+
+        record["output_dir"] = result.output_dir
+        record["metadata"] = result.metadata.model_dump()
+        record["sampled_frames"] = [frame.model_dump() for frame in result.frames]
+        record["updated_at"] = utc_now().isoformat()
+        self._record_path(video_id).write_text(json.dumps(record, indent=2), encoding="utf-8")
+        return record
 
     def get_transcript(self, video_id: str) -> TranscriptResponse | None:
         path = self._transcript_path(video_id)

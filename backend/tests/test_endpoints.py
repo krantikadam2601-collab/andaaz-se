@@ -35,8 +35,9 @@ def test_cors_headers_for_frontend_origin(client: TestClient) -> None:
 def test_upload_process_status_and_transcript_flow(
     client: TestClient,
     test_settings: Settings,
+    sample_video_path: Path,
 ) -> None:
-    video_bytes = b"\x00\x00\x00\x18ftypmp42" + b"0" * 1024
+    video_bytes = sample_video_path.read_bytes()
     upload_res = client.post(
         "/upload",
         files={"file": ("kitchen_demo.mp4", BytesIO(video_bytes), "video/mp4")},
@@ -58,20 +59,32 @@ def test_upload_process_status_and_transcript_flow(
     premature_res = client.get(f"/transcript/{video_id}")
     assert premature_res.status_code == 409
 
-    # Process video (placeholder)
-    process_res = client.post(f"/process/{video_id}")
+    # Process video using real FFmpeg + OpenCV local pipeline
+    process_res = client.post(f"/process/{video_id}?interval_seconds=1.0")
     assert process_res.status_code == 202
     process_data = process_res.json()
     assert process_data["video_id"] == video_id
     assert process_data["status"] == "completed"
     assert process_data["is_placeholder"] is True
+    assert process_data["frame_count_sampled"] == 2
+    assert process_data["metadata"]["width"] == 320
+    assert process_data["metadata"]["height"] == 240
+    assert process_data["metadata"]["has_audio"] is True
 
-    # Status check
+    output_dir = Path(process_data["output_dir"])
+    assert (output_dir / "audio.wav").is_file()
+    assert (output_dir / "metadata.json").is_file()
+    assert (output_dir / "frames" / "frame_0000.jpg").is_file()
+    assert (output_dir / "frames" / "frame_0001.jpg").is_file()
+
+    # Status check includes extracted metadata and sampled frames
     status_res = client.get(f"/status/{video_id}")
     assert status_res.status_code == 200
     status_data = status_res.json()
     assert status_data["status"] == "completed"
-    assert status_data["progress_stage"] == "placeholder_completed"
+    assert status_data["progress_stage"] == "video_processed_placeholder_transcript"
+    assert status_data["metadata"]["fps"] == 10.0
+    assert [f["timestamp"] for f in status_data["sampled_frames"]] == [0.0, 1.0]
 
     # Transcript check (verbatim spoken segments preserved separately from enrichments)
     transcript_res = client.get(f"/transcript/{video_id}")
@@ -89,11 +102,31 @@ def test_upload_process_status_and_transcript_flow(
         assert interp["original_text"] == seg["text"]
         assert 0.0 <= interp["confidence"] <= 1.0
 
-    # Verify visual evidence and uncertainty semantics
+    # Verify visual evidence cites sampled frame IDs and preserves uncertainty
     assert enrichments[0]["context_added"] is True
-    assert len(enrichments[0]["visual_evidence"]) >= 1
+    assert enrichments[0]["visual_evidence"][0]["frame_id"] == "frame_0000"
     assert enrichments[1]["context_added"] is False
     assert enrichments[1]["uncertainty"] is not None
+
+
+def test_process_corrupt_video_updates_failed_status(client: TestClient) -> None:
+    corrupt_bytes = b"\x00\x00\x00\x18ftypmp42" + b"corrupt" * 16
+    upload_res = client.post(
+        "/upload",
+        files={"file": ("broken.mp4", BytesIO(corrupt_bytes), "video/mp4")},
+    )
+    assert upload_res.status_code == 201
+    video_id = upload_res.json()["video_id"]
+
+    process_res = client.post(f"/process/{video_id}")
+    assert process_res.status_code == 422
+
+    status_res = client.get(f"/status/{video_id}")
+    assert status_res.status_code == 200
+    status_data = status_res.json()
+    assert status_data["status"] == "failed"
+    assert status_data["progress_stage"] == "video_processing_failed"
+    assert status_data["error"] is not None
 
 
 def test_upload_validation_rejects_invalid_extension(client: TestClient) -> None:
@@ -124,7 +157,7 @@ def test_upload_validation_rejects_empty_file(client: TestClient) -> None:
 
 
 def test_upload_validation_rejects_oversized_file(client: TestClient) -> None:
-    oversized = b"x" * (1024 * 1024 + 10)  # > 1 MB test limit
+    oversized = b"x" * (5 * 1024 * 1024 + 10)  # > 5 MB test limit
     response = client.post(
         "/upload",
         files={"file": ("big.mp4", BytesIO(oversized), "video/mp4")},

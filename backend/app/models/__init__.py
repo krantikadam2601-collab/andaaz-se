@@ -1,4 +1,12 @@
-from app.models.common import AdapterStatus, HealthResponse, VideoStatus, VisualEvidence
+from app.models.common import (
+    AdapterStatus,
+    HealthResponse,
+    SampledFrame,
+    VideoMetadata,
+    VideoProcessingResult,
+    VideoStatus,
+    VisualEvidence,
+)
 from app.models.transcript import (
     EnrichedInterpretation,
     SpokenSegment,
@@ -12,11 +20,14 @@ __all__ = [
     "EnrichedInterpretation",
     "HealthResponse",
     "ProcessResponse",
+    "SampledFrame",
     "SpokenSegment",
     "SpokenTranscript",
     "StatusResponse",
     "TranscriptResponse",
     "UploadResponse",
+    "VideoMetadata",
+    "VideoProcessingResult",
     "VideoStatus",
     "VisualEvidence",
 ]

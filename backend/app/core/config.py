@@ -43,6 +43,12 @@ class Settings(BaseSettings):
         default_factory=lambda: [".mp4", ".mov", ".webm", ".mkv", ".avi"]
     )
 
+    # Local video processing settings
+    frame_sample_interval_seconds: float = 2.0
+    audio_sample_rate: int = 16000
+    audio_channels: int = 1
+    ffmpeg_path: str | None = None
+
     # Optional AWS config (unused when local/mock adapters are active)
     aws_region: str = "us-east-1"
     s3_bucket_name: str = ""
@@ -60,6 +66,10 @@ class Settings(BaseSettings):
     @property
     def state_dir(self) -> Path:
         return self.local_data_dir / "state"
+
+    @property
+    def processed_dir(self) -> Path:
+        return self.local_data_dir / "processed"
 
 
 @lru_cache
