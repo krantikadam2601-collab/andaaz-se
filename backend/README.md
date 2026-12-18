@@ -22,15 +22,24 @@ backend/
 │   │   ├── storage_service.py
 │   │   ├── state_service.py
 │   │   └── processing_service.py
-│   └── video/                   # Local FFmpeg audio & OpenCV frame pipeline
-│       ├── audio_extractor.py
-│       ├── frame_sampler.py
-│       ├── pipeline.py
+│   ├── video/                   # Local FFmpeg audio & OpenCV frame pipeline
+│   │   ├── audio_extractor.py
+│   │   ├── frame_sampler.py
+│   │   ├── pipeline.py
+│   │   └── exceptions.py
+│   └── ai/                      # Mock & optional AWS Transcribe/Bedrock adapters
+│       ├── transcribe.py
+│       ├── bedrock.py
+│       ├── aligner.py
+│       ├── orchestrator.py
+│       ├── factory.py
+│       ├── interfaces.py
 │       └── exceptions.py
 ├── tests/
 │   ├── conftest.py
 │   ├── test_endpoints.py
-│   └── test_video_processing.py
+│   ├── test_video_processing.py
+│   └── test_ai_pipeline.py
 ├── .env.example
 ├── .gitignore
 ├── pyproject.toml
@@ -41,7 +50,7 @@ backend/
 
 - `GET /health` — Service health and active adapter modes (`local`/`mock` vs AWS)
 - `POST /upload` — Multipart video upload with extension, MIME type, and size validation
-- `POST /process/{video_id}` — Extracts WAV audio (FFmpeg) and sampled frames (OpenCV) into `data/processed/{video_id}/`, captures metadata, and stores placeholder transcript output
+- `POST /process/{video_id}` — Extracts WAV audio (FFmpeg) and sampled frames (OpenCV) into `data/processed/{video_id}/`, runs speech transcription + multimodal frame reasoning (mock by default, or optional Amazon Transcribe & Bedrock), and stores results
 - `GET /status/{video_id}` — Returns current job status, extracted video metadata, sampled frame info, and errors
 - `GET /transcript/{video_id}` — Returns verbatim `spoken_transcript` and separate `enriched_interpretations`
 

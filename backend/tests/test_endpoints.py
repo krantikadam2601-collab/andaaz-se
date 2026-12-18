@@ -3,7 +3,8 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
+from app.main import create_app
 
 
 def test_health_endpoint(client: TestClient) -> None:
@@ -82,7 +83,7 @@ def test_upload_process_status_and_transcript_flow(
     assert status_res.status_code == 200
     status_data = status_res.json()
     assert status_data["status"] == "completed"
-    assert status_data["progress_stage"] == "video_processed_placeholder_transcript"
+    assert status_data["progress_stage"] == "completed"
     assert status_data["metadata"]["fps"] == 10.0
     assert [f["timestamp"] for f in status_data["sampled_frames"]] == [0.0, 1.0]
 
@@ -91,6 +92,16 @@ def test_upload_process_status_and_transcript_flow(
     assert transcript_res.status_code == 200
     transcript_data = transcript_res.json()
     assert transcript_data["is_placeholder"] is True
+    assert transcript_data["adapters"] == {
+        "storage": "local",
+        "repository": "local",
+        "transcribe": "mock",
+        "bedrock": "mock",
+    }
+    assert len(transcript_data["frame_analyses"]) == 2
+    assert transcript_data["frame_analyses"][0]["objects"]
+    assert transcript_data["frame_analyses"][0]["gestures"]
+    assert transcript_data["frame_analyses"][0]["actions"]
 
     spoken_segments = transcript_data["spoken_transcript"]["segments"]
     enrichments = transcript_data["enriched_interpretations"]
@@ -169,3 +180,32 @@ def test_unknown_video_id_returns_404(client: TestClient) -> None:
     assert client.post("/process/vid_missing").status_code == 404
     assert client.get("/status/vid_missing").status_code == 404
     assert client.get("/transcript/vid_missing").status_code == 404
+
+
+def test_aws_transcribe_without_s3_bucket_returns_503_and_marks_failed(
+    tmp_path: Path,
+    sample_video_path: Path,
+) -> None:
+    aws_settings = Settings(
+        local_data_dir=tmp_path / "data",
+        transcribe_backend="aws",
+        s3_bucket_name="",
+    )
+    app = create_app(aws_settings)
+    app.dependency_overrides[get_settings] = lambda: aws_settings
+
+    with TestClient(app) as aws_client:
+        upload_res = aws_client.post(
+            "/upload",
+            files={"file": ("demo.mp4", BytesIO(sample_video_path.read_bytes()), "video/mp4")},
+        )
+        assert upload_res.status_code == 201
+        video_id = upload_res.json()["video_id"]
+
+        process_res = aws_client.post(f"/process/{video_id}")
+        assert process_res.status_code == 503
+
+        status_res = aws_client.get(f"/status/{video_id}")
+        assert status_res.status_code == 200
+        assert status_res.json()["status"] == "failed"
+        assert status_res.json()["progress_stage"] == "ai_configuration_error"

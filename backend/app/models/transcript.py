@@ -2,7 +2,19 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field
 
-from app.models.common import VideoStatus, VisualEvidence
+from app.models.common import AdapterStatus, VideoStatus, VisualEvidence
+
+
+class FrameAnalysis(BaseModel):
+    """Visual analysis of a single sampled video frame."""
+
+    frame_id: str
+    timestamp: float = Field(ge=0.0)
+    objects: list[str] = Field(default_factory=list)
+    gestures: list[str] = Field(default_factory=list)
+    actions: list[str] = Field(default_factory=list)
+    scene_summary: str
+    confidence: float = Field(ge=0.0, le=1.0)
 
 
 class SpokenSegment(BaseModel):
@@ -48,5 +60,7 @@ class TranscriptResponse(BaseModel):
     is_placeholder: bool = True
     language_code: str
     generated_at: datetime
+    adapters: AdapterStatus | None = None
+    frame_analyses: list[FrameAnalysis] = Field(default_factory=list)
     spoken_transcript: SpokenTranscript
     enriched_interpretations: list[EnrichedInterpretation]

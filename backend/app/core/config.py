@@ -49,6 +49,12 @@ class Settings(BaseSettings):
     audio_channels: int = 1
     ffmpeg_path: str | None = None
 
+    # AI pipeline settings
+    frame_alignment_window_seconds: float = 2.0
+    max_frames_for_bedrock: int = 8
+    transcribe_poll_interval_seconds: float = 2.0
+    transcribe_timeout_seconds: float = 120.0
+
     # Optional AWS config (unused when local/mock adapters are active)
     aws_region: str = "us-east-1"
     s3_bucket_name: str = ""

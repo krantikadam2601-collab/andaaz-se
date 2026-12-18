@@ -37,6 +37,7 @@ class StateService(Protocol):
         status: VideoStatus,
         progress_stage: str,
         error: str | None = None,
+        is_placeholder: bool | None = None,
     ) -> dict[str, Any]: ...
 
     def save_transcript(self, video_id: str, transcript: TranscriptResponse) -> None: ...
@@ -104,6 +105,7 @@ class LocalStateService:
         status: VideoStatus,
         progress_stage: str,
         error: str | None = None,
+        is_placeholder: bool | None = None,
     ) -> dict[str, Any]:
         record = self.get_record(video_id)
         if record is None:
@@ -112,6 +114,8 @@ class LocalStateService:
         record["status"] = status.value
         record["progress_stage"] = progress_stage
         record["error"] = error
+        if is_placeholder is not None:
+            record["is_placeholder"] = is_placeholder
         record["updated_at"] = utc_now().isoformat()
         self._record_path(video_id).write_text(json.dumps(record, indent=2), encoding="utf-8")
         return record
