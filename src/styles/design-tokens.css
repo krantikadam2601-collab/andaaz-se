@@ -1,0 +1,99 @@
+/* Andaaz Se — Editorial Design Tokens */
+
+:root {
+  /* Core Palette — balanced warm ivory, deep chocolate, olive, terracotta */
+  --ivory: #f7f2e8;
+  --parchment: #efe7d8;
+  --linen: #e5d8c3;
+  --paper-white: #fcf9f3;
+
+  --chocolate: #231610;
+  --espresso: #312018;
+  --cocoa: #4a3529;
+  --umber: #6a5244;
+  --ink-muted: #786356;
+
+  --terracotta: #ba5836;
+  --terracotta-deep: #963f22;
+  --terracotta-soft: #e9c7b7;
+  --rust: #a3472b;
+
+  --olive: #4b5c3e;
+  --olive-deep: #37452c;
+  --sage: #738364;
+  --sage-mist: #dfe4d4;
+  --sage-wash: #eef1e6;
+
+  --saffron: #c98d2b;
+  --saffron-soft: #f0dfb7;
+
+  --blush: #d6ada0;
+  --blush-soft: #f0e0d9;
+
+  /* Semantic Roles */
+  --bg-page: var(--ivory);
+  --bg-surface: var(--paper-white);
+  --bg-subtle: var(--parchment);
+  --bg-dark: var(--chocolate);
+  --bg-olive: var(--olive);
+
+  --text-primary: var(--chocolate);
+  --text-secondary: var(--cocoa);
+  --text-muted: var(--ink-muted);
+  --text-inverse: #f7f2e8;
+  --text-inverse-muted: #ccbda9;
+
+  --border-ink: rgba(35, 22, 16, 0.16);
+  --border-strong: rgba(35, 22, 16, 0.34);
+  --border-light: rgba(247, 242, 232, 0.18);
+
+  /* Modality distinction colors */
+  --speech-color: var(--terracotta);
+  --speech-bg: #f6e6de;
+  --visual-color: var(--olive);
+  --visual-bg: #e5eadc;
+  --inferred-color: var(--chocolate);
+  --inferred-bg: #f2e8d4;
+  --uncertain-color: #8f5f16;
+  --uncertain-bg: #f7ebd2;
+
+  /* Typography */
+  --font-display: 'Fraunces', Georgia, 'Times New Roman', serif;
+  --font-sans: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+
+  /* Spacing Scale */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.5rem;
+  --space-6: 2rem;
+  --space-7: 3rem;
+  --space-8: 4.5rem;
+  --space-9: 6.5rem;
+
+  /* Radii — editorial, tactile, restrained */
+  --radius-xs: 4px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 18px;
+  --radius-pill: 999px;
+
+  /* Paper Depth & Shadows */
+  --shadow-paper: 0 2px 6px rgba(35, 22, 16, 0.06), 0 10px 24px -10px rgba(35, 22, 16, 0.12);
+  --shadow-lift: 0 8px 18px -6px rgba(35, 22, 16, 0.16), 0 20px 38px -18px rgba(35, 22, 16, 0.22);
+  --shadow-offset: 5px 5px 0 rgba(35, 22, 16, 0.9);
+  --shadow-offset-soft: 4px 4px 0 rgba(35, 22, 16, 0.12);
+  --shadow-offset-rust: 5px 5px 0 rgba(186, 88, 54, 0.85);
+
+  /* Layout */
+  --container-max: 1260px;
+  --nav-height: 76px;
+
+  /* Motion */
+  --ease-editorial: cubic-bezier(0.22, 1, 0.36, 1);
+  --transition-fast: 180ms var(--ease-editorial);
+  --transition-base: 280ms var(--ease-editorial);
+  --transition-slow: 520ms var(--ease-editorial);
+}
