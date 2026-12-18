@@ -1,0 +1,85 @@
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, File, Form, UploadFile, status
+
+from app.api.dependencies import (
+    get_processing_service,
+    get_state_service,
+    get_storage_service,
+)
+from app.models.transcript import TranscriptResponse
+from app.models.video import ProcessResponse, StatusResponse, UploadResponse
+from app.services.processing_service import ProcessingService
+from app.services.state_service import StateService
+from app.services.storage_service import StorageService
+
+router = APIRouter(tags=["videos"])
+
+
+@router.post(
+    "/upload",
+    response_model=UploadResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_video(
+    file: UploadFile = File(...),
+    title: str | None = Form(default=None),
+    language_code: str = Form(default="en-US"),
+    storage_service: StorageService = Depends(get_storage_service),
+    state_service: StateService = Depends(get_state_service),
+) -> UploadResponse:
+    """Validate and store a video locally without requiring AWS credentials."""
+    stored = await storage_service.save_upload(file)
+    resolved_title = (title or "").strip() or Path(str(stored["filename"])).stem
+
+    record = state_service.create_record(
+        video_id=str(stored["video_id"]),
+        filename=str(stored["filename"]),
+        title=resolved_title,
+        content_type=str(stored["content_type"]),
+        size_bytes=int(stored["size_bytes"]),
+        language_code=language_code.strip() or "en-US",
+        storage_path=str(stored["storage_path"]),
+    )
+
+    return UploadResponse(
+        video_id=record["video_id"],
+        filename=record["filename"],
+        title=record["title"],
+        content_type=record["content_type"],
+        size_bytes=record["size_bytes"],
+        language_code=record["language_code"],
+        status=record["status"],
+        created_at=record["created_at"],
+    )
+
+
+@router.post(
+    "/process/{video_id}",
+    response_model=ProcessResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def process_video(
+    video_id: str,
+    processing_service: ProcessingService = Depends(get_processing_service),
+) -> ProcessResponse:
+    """Trigger placeholder video/AI processing for an uploaded video."""
+    return processing_service.process_video(video_id)
+
+
+@router.get("/status/{video_id}", response_model=StatusResponse)
+def get_video_status(
+    video_id: str,
+    processing_service: ProcessingService = Depends(get_processing_service),
+) -> StatusResponse:
+    """Fetch processing status and metadata for a video."""
+    return processing_service.get_status(video_id)
+
+
+@router.get("/transcript/{video_id}", response_model=TranscriptResponse)
+def get_video_transcript(
+    video_id: str,
+    processing_service: ProcessingService = Depends(get_processing_service),
+) -> TranscriptResponse:
+    """Fetch verbatim spoken transcript and separate context-enriched interpretation."""
+    return processing_service.get_transcript(video_id)

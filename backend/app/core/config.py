@@ -1,0 +1,68 @@
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Application configuration loaded from environment variables or .env."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_name: str = "Andaaz Se Backend"
+    app_version: str = "0.1.0"
+    environment: Literal["development", "staging", "production"] = "development"
+    debug: bool = True
+
+    # CORS settings (comma-separated origins in env or JSON array)
+    cors_origins: list[str] = Field(
+        default_factory=lambda: [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+        ]
+    )
+
+    # Adapter toggles: local/mock by default so no AWS credentials are required
+    storage_backend: Literal["local", "s3"] = "local"
+    repo_backend: Literal["local", "dynamodb"] = "local"
+    transcribe_backend: Literal["mock", "aws"] = "mock"
+    bedrock_backend: Literal["mock", "aws"] = "mock"
+
+    # Local storage & upload validation
+    local_data_dir: Path = Path("./data")
+    max_upload_mb: int = 100
+    allowed_video_extensions: list[str] = Field(
+        default_factory=lambda: [".mp4", ".mov", ".webm", ".mkv", ".avi"]
+    )
+
+    # Optional AWS config (unused when local/mock adapters are active)
+    aws_region: str = "us-east-1"
+    s3_bucket_name: str = ""
+    dynamodb_table_name: str = ""
+    bedrock_model_id: str = "anthropic.claude-3-5-sonnet-20241022-v2:0"
+
+    @property
+    def max_upload_bytes(self) -> int:
+        return self.max_upload_mb * 1024 * 1024
+
+    @property
+    def uploads_dir(self) -> Path:
+        return self.local_data_dir / "uploads"
+
+    @property
+    def state_dir(self) -> Path:
+        return self.local_data_dir / "state"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return cached application settings instance."""
+    return Settings()
