@@ -13,7 +13,7 @@ from typing import Any, Protocol
 
 from .alignment import has_deictic_cue
 from .configuration import PipelineConfig
-from .exceptions import ConfigurationError, PipelineError
+from .exceptions import ConfigurationError, PipelineError, classify_aws_exception
 from .schemas import (
     AlignedSegment,
     OutputSegment,
@@ -273,7 +273,14 @@ class BedrockInterpreter:
                 "boto3 is required for Amazon Bedrock mode. "
                 "Install it with `pip install boto3` or use rule_based mode."
             ) from exc
-        return boto3.client("bedrock-runtime", region_name=self._config.aws_region)
+        try:
+            return boto3.client("bedrock-runtime", region_name=self._config.aws_region)
+        except Exception as exc:
+            raise classify_aws_exception(
+                exc,
+                service="Amazon Bedrock Interpretation (client init)",
+                runtime_error_cls=PipelineError,
+            ) from exc
 
     def interpret(self, aligned_segments: list[AlignedSegment]) -> list[OutputSegment]:
         client = self._get_client()
@@ -306,7 +313,11 @@ class BedrockInterpreter:
                 if not isinstance(parsed, dict):
                     raise ValueError("Interpreter response must be a JSON object.")
             except Exception as exc:
-                raise PipelineError(f"Bedrock interpretation failed: {exc}") from exc
+                raise classify_aws_exception(
+                    exc,
+                    service=f"Amazon Bedrock Interpretation ({self._config.bedrock_model_id})",
+                    runtime_error_cls=PipelineError,
+                ) from exc
 
             obs = primary.observation
             ref_obj = (
@@ -314,9 +325,13 @@ class BedrockInterpreter:
                 if isinstance(parsed.get("referenced_object"), str) and not aligned.is_ambiguous
                 else None
             )
+            raw_enriched = parsed.get("enriched_interpretation")
             enriched = (
-                parsed.get("enriched_interpretation")
-                if isinstance(parsed.get("enriched_interpretation"), str) and not aligned.is_ambiguous
+                raw_enriched.strip()
+                if isinstance(raw_enriched, str)
+                and raw_enriched.strip()
+                and raw_enriched.strip() != seg.text
+                and not aligned.is_ambiguous
                 else None
             )
             model_uncertainty = (

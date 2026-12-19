@@ -11,9 +11,12 @@ from .exceptions import ConfigurationError
 if TYPE_CHECKING:
     from app.core.config import Settings
 
+_VALID_AI_MODES = {"mock", "aws"}
 _VALID_TRANSCRIBE_PROVIDERS = {"mock", "aws", "amazon_transcribe"}
 _VALID_VISION_PROVIDERS = {"mock", "aws", "bedrock"}
 _VALID_INTERPRETATION_PROVIDERS = {"rule_based", "aws", "bedrock"}
+
+DEFAULT_BEDROCK_MODEL_ID = "amazon.nova-lite-v1:0"
 
 
 def _parse_float(name: str, default: float) -> float:
@@ -63,7 +66,7 @@ class PipelineConfig:
     aws_region: str = "us-east-1"
     s3_bucket_name: str | None = None
     s3_input_prefix: str = "andaaz-se/audio"
-    bedrock_model_id: str | None = None
+    bedrock_model_id: str | None = DEFAULT_BEDROCK_MODEL_ID
 
     def __post_init__(self) -> None:
         if self.transcribe_provider not in _VALID_TRANSCRIBE_PROVIDERS:
@@ -89,6 +92,14 @@ class PipelineConfig:
             raise ConfigurationError("alignment_max_gap_seconds must be non-negative.")
         if not 0.0 <= self.alignment_min_relevance_score <= 1.0:
             raise ConfigurationError("alignment_min_relevance_score must be between 0.0 and 1.0.")
+        uses_bedrock = (
+            self.vision_provider in {"aws", "bedrock"}
+            or self.interpretation_provider in {"aws", "bedrock"}
+        )
+        if uses_bedrock and not (self.bedrock_model_id or "").strip():
+            raise ConfigurationError(
+                "BEDROCK_MODEL_ID must be non-empty when AWS Bedrock vision or interpretation is enabled."
+            )
 
     @property
     def uses_aws(self) -> bool:
@@ -99,8 +110,13 @@ class PipelineConfig:
             or self.interpretation_provider in {"aws", "bedrock"}
         )
 
+    @property
+    def uses_mock(self) -> bool:
+        """Return True if transcription or vision uses local mock adapters."""
+        return self.transcribe_provider == "mock" or self.vision_provider == "mock"
+
     @classmethod
-    def from_settings(cls, settings: Settings, *, language_code: str = "en-US") -> PipelineConfig:
+    def from_settings(cls, settings: Settings, *, language_code: str | None = None) -> PipelineConfig:
         """Build PipelineConfig from backend Pydantic Settings."""
         interp = settings.interpretation_provider or (
             "bedrock" if settings.bedrock_backend == "aws" else "rule_based"
@@ -109,7 +125,7 @@ class PipelineConfig:
             transcribe_provider=settings.transcribe_backend,
             vision_provider=settings.bedrock_backend,
             interpretation_provider=interp,
-            language_code=language_code,
+            language_code=(language_code or settings.transcribe_language_code).strip() or "en-US",
             transcribe_poll_interval_seconds=settings.transcribe_poll_interval_seconds,
             transcribe_timeout_seconds=settings.transcribe_timeout_seconds,
             vision_sample_interval_seconds=settings.frame_sample_interval_seconds,
@@ -125,24 +141,35 @@ class PipelineConfig:
 
     @classmethod
     def from_env(cls) -> PipelineConfig:
-        """Build configuration from environment variables with safe mock defaults."""
-        transcribe_raw = (
-            os.getenv("TRANSCRIBE_BACKEND")
-            or os.getenv("ANDAAZ_TRANSCRIBE_PROVIDER")
-            or "mock"
-        ).strip().lower()
-        vision_raw = (
-            os.getenv("BEDROCK_BACKEND")
-            or os.getenv("ANDAAZ_VISION_PROVIDER")
-            or "mock"
-        ).strip().lower()
-        interp_raw = (
-            os.getenv("ANDAAZ_INTERPRETATION_PROVIDER")
-            or ("bedrock" if vision_raw in {"aws", "bedrock"} else "rule_based")
-        ).strip().lower()
+        """Build configuration from environment variables with strict AI_MODE validation."""
+        ai_mode_raw = os.getenv("AI_MODE")
+        ai_mode = ai_mode_raw.strip().lower() if ai_mode_raw is not None else ""
+        if ai_mode and ai_mode not in _VALID_AI_MODES:
+            raise ConfigurationError(
+                f"Invalid AI_MODE: {ai_mode_raw!r}. Expected one of {sorted(_VALID_AI_MODES)}."
+            )
+
+        explicit_interp = os.getenv("INTERPRETATION_PROVIDER", "").strip().lower()
+        if ai_mode == "aws":
+            transcribe_raw = "aws"
+            vision_raw = "bedrock"
+            interp_raw = explicit_interp or "bedrock"
+        elif ai_mode == "mock":
+            transcribe_raw = "mock"
+            vision_raw = "mock"
+            interp_raw = "rule_based"
+        else:
+            transcribe_raw = (os.getenv("TRANSCRIBE_BACKEND") or "mock").strip().lower()
+            vision_raw = (os.getenv("BEDROCK_BACKEND") or "mock").strip().lower()
+            interp_raw = explicit_interp or (
+                "bedrock" if vision_raw in {"aws", "bedrock"} else "rule_based"
+            )
 
         bucket = os.getenv("S3_BUCKET_NAME", "").strip() or None
-        model_id = os.getenv("BEDROCK_MODEL_ID", "").strip() or None
+        if "BEDROCK_MODEL_ID" in os.environ:
+            model_id = os.environ["BEDROCK_MODEL_ID"].strip() or None
+        else:
+            model_id = DEFAULT_BEDROCK_MODEL_ID
 
         return cls(
             transcribe_provider=transcribe_raw,

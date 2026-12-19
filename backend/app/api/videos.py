@@ -7,6 +7,7 @@ from app.api.dependencies import (
     get_state_service,
     get_storage_service,
 )
+from app.core.config import Settings, get_settings
 from app.models.transcript import TranscriptResponse
 from app.models.video import ProcessResponse, StatusResponse, UploadResponse
 from app.services.processing_service import ProcessingService
@@ -24,13 +25,15 @@ router = APIRouter(tags=["videos"])
 async def upload_video(
     file: UploadFile = File(...),
     title: str | None = Form(default=None),
-    language_code: str = Form(default="en-US"),
+    language_code: str | None = Form(default=None),
+    settings: Settings = Depends(get_settings),
     storage_service: StorageService = Depends(get_storage_service),
     state_service: StateService = Depends(get_state_service),
 ) -> UploadResponse:
     """Validate and store a video locally (or in S3 when STORAGE_BACKEND=s3)."""
     stored = await storage_service.save_upload(file)
     resolved_title = (title or "").strip() or Path(str(stored["filename"])).stem
+    resolved_language = (language_code or "").strip() or settings.transcribe_language_code
 
     record = state_service.create_record(
         video_id=str(stored["video_id"]),
@@ -38,7 +41,7 @@ async def upload_video(
         title=resolved_title,
         content_type=str(stored["content_type"]),
         size_bytes=int(stored["size_bytes"]),
-        language_code=language_code.strip() or "en-US",
+        language_code=resolved_language,
         storage_path=str(stored["storage_path"]),
     )
 

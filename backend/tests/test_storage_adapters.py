@@ -56,8 +56,10 @@ async def test_s3_storage_service_uploads_caches_and_syncs_processed_dir(tmp_pat
     (processed_dir / "frames").mkdir(parents=True, exist_ok=True)
     (processed_dir / "audio.wav").write_bytes(b"RIFF")
     (processed_dir / "frames" / "frame_0000.jpg").write_bytes(b"JPEG")
-    service.sync_processed_dir(video_id, processed_dir)
+    uris = service.sync_processed_dir(video_id, processed_dir)
     assert fake_s3.upload_file.call_count == 3
+    assert uris["audio.wav"] == f"s3://andaaz-test-bucket/processed/{video_id}/audio.wav"
+    assert uris["frames/frame_0000.jpg"] == f"s3://andaaz-test-bucket/processed/{video_id}/frames/frame_0000.jpg"
 
 
 def test_s3_storage_requires_bucket_name(tmp_path: Path) -> None:

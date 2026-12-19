@@ -1,4 +1,4 @@
-"""Comprehensive unit and integration tests for the reconciled Andaaz Se AI pipeline."""
+"""Unit and integration tests for honest mock mode and AWS Transcribe/Bedrock adapters."""
 
 from __future__ import annotations
 
@@ -7,10 +7,12 @@ from pathlib import Path
 import unittest
 from typing import Any
 
+from botocore.exceptions import ClientError, NoCredentialsError, NoRegionError
+from pydantic import ValidationError as PydanticValidationError
 import pytest
 
-from app.ai.alignment import align_segments_with_observations
-from app.ai.configuration import PipelineConfig
+from app.ai.alignment import align_segments_with_observations, has_deictic_cue
+from app.ai.configuration import DEFAULT_BEDROCK_MODEL_ID, PipelineConfig
 from app.ai.exceptions import ConfigurationError, TranscriptionError, VisionAnalysisError
 from app.ai.factory import build_ai_pipeline, run_video_ai_analysis, to_transcript_response
 from app.ai.interpretation import (
@@ -65,18 +67,68 @@ class _FailingVisionAdapter:
         raise VisionAnalysisError("Simulated Bedrock timeout")
 
 
-class TranscriptionTests(unittest.TestCase):
-    def test_mock_transcription_returns_verbatim_timestamped_segments(self) -> None:
-        adapter = MockTranscriptionAdapter()
-        segments = adapter.transcribe(None, video_id="video_001")
-        self.assertGreaterEqual(len(segments), 3)
-        self.assertTrue(all(seg.is_mock for seg in segments))
+def _sample_scripted_segments() -> list[TranscriptSegment]:
+    return [
+        TranscriptSegment(2.0, 6.0, "Keep it moving slowly so nothing sticks.", is_mock=True),
+        TranscriptSegment(12.0, 15.0, "Add a little more", is_mock=True),
+        TranscriptSegment(21.0, 25.5, "Turn it down right about here.", is_mock=True),
+        TranscriptSegment(31.0, 35.0, "Just a pinch of this one.", is_mock=True),
+        TranscriptSegment(41.0, 46.0, "Let it rest for two minutes before serving.", is_mock=True),
+    ]
 
-        sugar_seg = next(seg for seg in segments if "Add a little more" in seg.text)
-        self.assertEqual(sugar_seg.timestamp_start, 12.0)
-        self.assertEqual(sugar_seg.timestamp_end, 15.0)
-        self.assertEqual(sugar_seg.text, "Add a little more")
-        self.assertIsNone(sugar_seg.confidence)
+
+def _sample_scripted_observations() -> list[VisualObservation]:
+    return [
+        VisualObservation(
+            timestamp=3.4,
+            frame_reference="frame_002",
+            action="Person stirs batter clockwise with a wooden spoon",
+            objects=["wooden spoon", "bowl", "batter"],
+            gestures=["circular stirring motion"],
+            is_mock=True,
+        ),
+        VisualObservation(
+            timestamp=12.5,
+            frame_reference="frame_001",
+            action="Person adds sugar to a bowl",
+            objects=["sugar", "bowl", "spoon"],
+            gestures=["pouring motion"],
+            is_mock=True,
+        ),
+        VisualObservation(
+            timestamp=22.8,
+            frame_reference="frame_003",
+            action="Person turns the stovetop dial toward the low flame position",
+            objects=["stovetop dial", "burner"],
+            gestures=["turning dial counter-clockwise"],
+            is_mock=True,
+        ),
+        VisualObservation(
+            timestamp=32.6,
+            frame_reference="frame_004",
+            action="Person reaches toward a small jar partially obscured by steam",
+            objects=[],
+            gestures=["reaching toward jar"],
+            is_ambiguous=True,
+            uncertainty_note="Steam occludes the container label.",
+            is_mock=True,
+        ),
+    ]
+
+
+class TranscriptionTests(unittest.TestCase):
+    def test_default_mock_transcription_is_explicit_and_never_fabricates_cooking_speech(self) -> None:
+        adapter = MockTranscriptionAdapter()
+        segments = adapter.transcribe(None, video_id="french_toast_01", language_code="en-IN")
+        self.assertEqual(len(segments), 1)
+        seg = segments[0]
+        self.assertTrue(seg.is_mock)
+        self.assertIsNone(seg.confidence)
+        self.assertEqual(seg.speaker_label, "mock_placeholder")
+        self.assertIn("[MOCK TRANSCRIPT]", seg.text)
+        self.assertIn("en-IN", seg.text)
+        for forbidden in ("sugar", "batter", "Add a little more", "pinch of this"):
+            self.assertNotIn(forbidden.lower(), seg.text.lower())
 
     def test_parse_amazon_transcribe_audio_segments_preserves_provider_confidence(self) -> None:
         payload = {
@@ -106,15 +158,50 @@ class TranscriptionTests(unittest.TestCase):
         self.assertAlmostEqual(segments[0].confidence or 0.0, 0.945, places=3)
         self.assertFalse(segments[0].is_mock)
 
+    def test_parse_amazon_transcribe_item_fallback_supports_hindi_punctuation(self) -> None:
+        payload = {
+            "results": {
+                "items": [
+                    {"type": "pronunciation", "start_time": "0.4", "end_time": "0.8", "speaker_label": "spk_0", "alternatives": [{"content": "इसमें", "confidence": "0.91"}]},
+                    {"type": "pronunciation", "start_time": "0.9", "end_time": "1.2", "speaker_label": "spk_0", "alternatives": [{"content": "थोड़ा", "confidence": "0.95"}]},
+                    {"type": "punctuation", "alternatives": [{"content": "।"}]},
+                ]
+            }
+        }
+        segments = _parse_transcribe_payload(payload)
+        self.assertEqual(len(segments), 1)
+        self.assertEqual(segments[0].text, "इसमें थोड़ा।")
+        self.assertEqual(segments[0].timestamp_start, 0.4)
+        self.assertEqual(segments[0].timestamp_end, 1.2)
+        self.assertAlmostEqual(segments[0].confidence or 0.0, 0.93, places=2)
+        self.assertFalse(segments[0].is_mock)
+
     def test_parse_transcribe_empty_payload_returns_empty_list(self) -> None:
         self.assertEqual(_parse_transcribe_payload({"results": {}}), [])
 
 
 class VisionTests(unittest.TestCase):
-    def test_visual_observation_contract_formatting(self) -> None:
+    def test_default_mock_vision_never_fabricates_objects_or_cooking_actions(self) -> None:
         adapter = MockVisionAdapter()
-        observations = adapter.analyze_frames([], video_id="video_001")
-        sugar_obs = next(o for o in observations if o.frame_reference == "frame_001")
+        frames = [
+            SampledFrame(frame_reference="frame_0000", timestamp=0.0),
+            SampledFrame(frame_reference="frame_0001", timestamp=2.0),
+        ]
+        observations = adapter.analyze_frames(frames, video_id="french_toast_01")
+        self.assertEqual(len(observations), 2)
+        for obs in observations:
+            self.assertTrue(obs.is_mock)
+            self.assertTrue(obs.is_ambiguous)
+            self.assertIsNone(obs.action)
+            self.assertIsNone(obs.confidence)
+            self.assertEqual(obs.objects, [])
+            self.assertEqual(obs.gestures, [])
+            self.assertIn("[MOCK VISION]", obs.raw_observation or "")
+            self.assertNotIn("sugar", (obs.raw_observation or "").lower())
+            self.assertNotIn("batter", (obs.raw_observation or "").lower())
+
+    def test_visual_observation_contract_formatting(self) -> None:
+        sugar_obs = _sample_scripted_observations()[1]
         formatted = sugar_obs.to_contract_dict()
         self.assertEqual(
             set(formatted.keys()),
@@ -130,17 +217,6 @@ class VisionTests(unittest.TestCase):
         selected = select_meaningful_frames(frames, min_interval_seconds=2.0, max_frames=4)
         self.assertEqual(len(selected), 4)
         self.assertEqual([f.timestamp for f in selected], [0.0, 2.0, 4.0, 6.0])
-
-    def test_unknown_frame_in_mock_mode_does_not_fabricate_objects(self) -> None:
-        adapter = MockVisionAdapter()
-        obs_list = adapter.analyze_frames(
-            [SampledFrame(frame_reference="frame_unknown", timestamp=9.0)],
-            video_id="video_001",
-        )
-        self.assertEqual(len(obs_list), 1)
-        self.assertIsNone(obs_list[0].action)
-        self.assertEqual(obs_list[0].objects, [])
-        self.assertTrue(obs_list[0].is_ambiguous)
 
 
 class AlignmentTests(unittest.TestCase):
@@ -239,6 +315,11 @@ class AlignmentTests(unittest.TestCase):
         self.assertTrue(aligned[0].is_ambiguous)
         self.assertIsNotNone(aligned[0].alignment_uncertainty)
 
+    def test_hindi_and_hinglish_deictic_cues_detected(self) -> None:
+        self.assertTrue(has_deictic_cue("इसमें थोड़ा और डालो"))
+        self.assertTrue(has_deictic_cue("Yeh pan mein daal do"))
+        self.assertFalse(has_deictic_cue("Preheat oven"))
+
 
 class InterpretationTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -255,8 +336,7 @@ class InterpretationTests(unittest.TestCase):
             )
         ]
         aligned = align_segments_with_observations(speech, obs)
-        outputs = self.interpreter.interpret(aligned)
-        seg = outputs[0]
+        seg = self.interpreter.interpret(aligned)[0]
         self.assertEqual(seg.original_speech, "Add a little more")
         self.assertEqual(seg.detected_action, "Person adds sugar to a bowl")
         self.assertEqual(seg.referenced_object, "Sugar")
@@ -302,8 +382,12 @@ class InterpretationTests(unittest.TestCase):
 
 
 class PipelineAndContractTests(unittest.TestCase):
-    def test_full_mock_pipeline_matches_shared_json_contract(self) -> None:
-        pipeline = AndaazSePipeline(PipelineConfig.mock())
+    def test_full_pipeline_matches_shared_json_contract_with_injected_observations(self) -> None:
+        pipeline = AndaazSePipeline(
+            PipelineConfig.mock(),
+            transcription_adapter=MockTranscriptionAdapter(_sample_scripted_segments()),
+            vision_adapter=MockVisionAdapter(_sample_scripted_observations()),
+        )
         output = pipeline.run_as_dict(video_id="video_001")
 
         self.assertEqual(validate_output_contract(output), [])
@@ -339,6 +423,7 @@ class PipelineAndContractTests(unittest.TestCase):
     def test_failed_vision_preserves_original_speech_as_incomplete(self) -> None:
         pipeline = AndaazSePipeline(
             PipelineConfig.mock(),
+            transcription_adapter=MockTranscriptionAdapter(_sample_scripted_segments()),
             vision_adapter=_FailingVisionAdapter(),
         )
         output = pipeline.run_as_dict(
@@ -377,33 +462,43 @@ class PipelineAndContractTests(unittest.TestCase):
             PipelineConfig(transcribe_provider="unsupported")
 
 
-def test_factory_defaults_to_mock_and_rule_based() -> None:
-    settings = Settings()
-    pipeline = build_ai_pipeline(settings)
-    assert isinstance(pipeline.transcription_adapter, MockTranscriptionAdapter)
-    assert isinstance(pipeline.vision_adapter, MockVisionAdapter)
-    assert isinstance(pipeline.interpreter, RuleBasedInterpreter)
+def test_explicit_ai_mode_settings_and_nova_default() -> None:
+    default_settings = Settings()
+    assert default_settings.bedrock_model_id == DEFAULT_BEDROCK_MODEL_ID == "amazon.nova-lite-v1:0"
+    assert default_settings.uses_mock_ai is True
+
+    aws_settings = Settings(ai_mode="aws", s3_bucket_name="my-bucket")
+    assert aws_settings.is_aws_ai_mode is True
+    assert aws_settings.uses_mock_ai is False
+    assert aws_settings.transcribe_backend == "aws"
+    assert aws_settings.bedrock_backend == "aws"
+    assert aws_settings.interpretation_provider == "bedrock"
+
+    mock_settings = Settings(ai_mode="mock", transcribe_backend="aws", bedrock_backend="aws")
+    assert mock_settings.uses_mock_ai is True
+    assert mock_settings.transcribe_backend == "mock"
+    assert mock_settings.bedrock_backend == "mock"
 
 
-def test_factory_selects_aws_adapters_when_configured() -> None:
-    settings = Settings(
-        transcribe_backend="aws",
-        bedrock_backend="aws",
-        s3_bucket_name="my-bucket",
-    )
-    pipeline = build_ai_pipeline(settings)
-    assert isinstance(pipeline.transcription_adapter, AmazonTranscribeAdapter)
-    assert isinstance(pipeline.vision_adapter, BedrockVisionAdapter)
-    assert isinstance(pipeline.interpreter, BedrockInterpreter)
+def test_factory_defaults_to_mock_and_switches_to_aws() -> None:
+    mock_pipeline = build_ai_pipeline(Settings())
+    assert isinstance(mock_pipeline.transcription_adapter, MockTranscriptionAdapter)
+    assert isinstance(mock_pipeline.vision_adapter, MockVisionAdapter)
+    assert isinstance(mock_pipeline.interpreter, RuleBasedInterpreter)
+
+    aws_pipeline = build_ai_pipeline(Settings(ai_mode="aws", s3_bucket_name="my-bucket"))
+    assert isinstance(aws_pipeline.transcription_adapter, AmazonTranscribeAdapter)
+    assert isinstance(aws_pipeline.vision_adapter, BedrockVisionAdapter)
+    assert isinstance(aws_pipeline.interpreter, BedrockInterpreter)
 
 
-def test_backend_video_to_ai_bridge_with_real_sampled_frames(
+def test_mock_output_cannot_masquerade_as_real_output(
     test_settings: Settings,
     sample_video_path: Path,
 ) -> None:
     processor = LocalVideoProcessor(test_settings)
     video_result = processor.process(
-        video_id="vid_bridge",
+        video_id="vid_honest_mock",
         video_path=sample_video_path,
         interval_seconds=1.0,
     )
@@ -411,58 +506,63 @@ def test_backend_video_to_ai_bridge_with_real_sampled_frames(
     pipeline = build_ai_pipeline(test_settings)
     detailed = run_video_ai_analysis(
         pipeline=pipeline,
-        video_id="vid_bridge",
+        video_id="vid_honest_mock",
         video_result=video_result,
-        language_code="en-US",
+        language_code="hi-IN",
     )
 
+    # Even if caller passes AWS settings, is_mock=True on output forces is_placeholder=True
+    spoofed_settings = Settings(ai_mode="aws", s3_bucket_name="bucket")
     response = to_transcript_response(
-        video_id="vid_bridge",
-        title="Sample Bridge",
-        language_code="en-US",
+        video_id="vid_honest_mock",
+        title="French Toast",
+        language_code="hi-IN",
         generated_at=utc_now(),
-        settings=test_settings,
+        settings=spoofed_settings,
         detailed=detailed,
     )
 
-    assert response.pipeline_status == "completed"
-    assert len(response.frame_analyses) == 2
-    assert len(response.spoken_transcript.segments) == 2
-    assert len(response.enriched_interpretations) == 2
-
-    # First segment resolves sugar into the mixture with frame_0000 evidence
-    first = response.enriched_interpretations[0]
-    assert first.original_text == "Add a little more"
-    assert first.context_added is True
-    assert first.enriched_text == "Add a little more sugar to the mixture"
-    assert first.visual_evidence[0].frame_id == "frame_0000"
-
-    # Second segment aligns with steam-occluded frame_0001 and preserves literal speech
-    second = response.enriched_interpretations[1]
-    assert second.original_text == "Just a pinch of this one."
-    assert second.context_added is False
-    assert second.enriched_text == "Just a pinch of this one."
-    assert second.uncertainty is not None
+    assert response.is_placeholder is True
+    assert "[MOCK TRANSCRIPT]" in response.spoken_transcript.full_text
+    assert "hi-IN" in response.spoken_transcript.full_text
+    for fa in response.frame_analyses:
+        assert fa.objects == []
+        assert fa.gestures == []
+        assert fa.actions == []
+        assert "[MOCK VISION]" in fa.scene_summary
+    for interp in response.enriched_interpretations:
+        assert interp.context_added is False
+        assert interp.enriched_text == interp.original_text
+        assert interp.confidence is None
 
 
-def test_amazon_transcribe_adapter_with_mocked_boto3(
-    tmp_path: Path,
+@pytest.mark.parametrize("lang_code", ["en-US", "en-IN", "hi-IN"])
+def test_amazon_transcribe_uploads_actual_wav_bytes_and_uses_language_code(
+    test_settings: Settings,
+    sample_video_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    lang_code: str,
 ) -> None:
-    audio_file = tmp_path / "audio.wav"
-    audio_file.write_bytes(b"RIFF" + b"\x00" * 64)
+    processor = LocalVideoProcessor(test_settings)
+    video_result = processor.process(
+        video_id=f"vid_tr_{lang_code}",
+        video_path=sample_video_path,
+        interval_seconds=1.0,
+    )
+    extracted_wav = Path(video_result.metadata.audio_path)
+    expected_wav_bytes = extracted_wav.read_bytes()
 
-    uploaded = {}
+    captured: dict[str, Any] = {}
 
     class FakeS3:
         def upload_file(self, filename: str, bucket: str, key: str) -> None:
-            uploaded["filename"] = filename
-            uploaded["bucket"] = bucket
-            uploaded["key"] = key
+            captured["uploaded_bytes"] = Path(filename).read_bytes()
+            captured["bucket"] = bucket
+            captured["key"] = key
 
     class FakeTranscribe:
         def start_transcription_job(self, **kwargs) -> dict:
-            uploaded["job_name"] = kwargs["TranscriptionJobName"]
+            captured["job_kwargs"] = kwargs
             return {}
 
         def get_transcription_job(self, TranscriptionJobName: str) -> dict:
@@ -477,22 +577,23 @@ def test_amazon_transcribe_adapter_with_mocked_boto3(
         "results": {
             "audio_segments": [
                 {
-                    "start_time": "0.5",
-                    "end_time": "2.1",
-                    "transcript": "Add a little more.",
+                    "start_time": "0.2",
+                    "end_time": "1.8",
+                    "transcript": "Flip the toast now.",
                     "speaker_label": "spk_0",
                 }
             ],
             "items": [
                 {
                     "type": "pronunciation",
-                    "start_time": "0.5",
-                    "end_time": "2.0",
-                    "alternatives": [{"confidence": "0.98"}],
+                    "start_time": "0.2",
+                    "end_time": "1.8",
+                    "alternatives": [{"confidence": "0.97"}],
                 }
             ],
         }
     }
+
     class FakeHTTPResponse:
         def __enter__(self):
             return self
@@ -511,6 +612,7 @@ def test_amazon_transcribe_adapter_with_mocked_boto3(
     config = PipelineConfig(
         transcribe_provider="aws",
         s3_bucket_name="andaaz-test-bucket",
+        language_code=lang_code,
         transcribe_poll_interval_seconds=0.0,
     )
     adapter = AmazonTranscribeAdapter(
@@ -518,73 +620,426 @@ def test_amazon_transcribe_adapter_with_mocked_boto3(
         s3_client=FakeS3(),
         transcribe_client=FakeTranscribe(),
     )
-    segments = adapter.transcribe(audio_file, video_id="vid_aws", language_code="en-US")
-    assert uploaded["bucket"] == "andaaz-test-bucket"
-    assert uploaded["key"] == "andaaz-se/audio/vid_aws/audio.wav"
-    assert len(segments) == 1
-    assert segments[0].text == "Add a little more."
-    assert segments[0].confidence == 0.98
+    segments = adapter.transcribe(
+        extracted_wav,
+        video_id="vid_ft",
+        language_code=lang_code,
+    )
+
+    assert captured["uploaded_bytes"] == expected_wav_bytes
+    assert captured["bucket"] == "andaaz-test-bucket"
+    assert captured["key"] == "andaaz-se/audio/vid_ft/audio.wav"
+    assert captured["job_kwargs"]["LanguageCode"] == lang_code
+    assert captured["job_kwargs"]["MediaFormat"] == "wav"
+    assert captured["job_kwargs"]["Media"]["MediaFileUri"] == (
+        "s3://andaaz-test-bucket/andaaz-se/audio/vid_ft/audio.wav"
+    )
+    assert segments[0].text == "Flip the toast now."
+    assert segments[0].is_mock is False
 
 
-def test_bedrock_vision_and_interpreter_with_mocked_client(
+def test_amazon_transcribe_fails_loudly_on_missing_credentials(tmp_path: Path) -> None:
+    audio_file = tmp_path / "audio.wav"
+    audio_file.write_bytes(b"RIFF" + b"\x00" * 64)
+
+    class UnauthS3:
+        def upload_file(self, filename: str, bucket: str, key: str) -> None:
+            raise NoCredentialsError()
+
+    adapter = AmazonTranscribeAdapter(
+        PipelineConfig(transcribe_provider="aws", s3_bucket_name="andaaz-bucket"),
+        s3_client=UnauthS3(),
+    )
+    with pytest.raises(ConfigurationError, match="NoCredentialsError"):
+        adapter.transcribe(audio_file, video_id="vid_no_creds", language_code="en-US")
+
+
+def test_amazon_transcribe_fails_loudly_on_silent_video() -> None:
+    adapter = AmazonTranscribeAdapter(
+        PipelineConfig(transcribe_provider="aws", s3_bucket_name="andaaz-bucket")
+    )
+    with pytest.raises(TranscriptionError, match="No audio stream"):
+        adapter.transcribe(None, video_id="vid_silent", language_code="en-US")
+
+
+def test_bedrock_nova_receives_actual_frame_bytes_and_never_fabricates_confidence(
     test_settings: Settings,
     sample_video_path: Path,
 ) -> None:
     processor = LocalVideoProcessor(test_settings)
     video_result = processor.process(
-        video_id="vid_bedrock_aws",
+        video_id="vid_nova",
         video_path=sample_video_path,
         interval_seconds=1.0,
     )
+    expected_frame_bytes = [Path(f.file_path).read_bytes() for f in video_result.frames]
+    received_frame_bytes: list[bytes] = []
+    received_models: list[str] = []
 
-    class FakeBedrock:
+    class FakeNovaBedrock:
         def converse(self, **kwargs) -> dict:
+            received_models.append(kwargs["modelId"])
             user_content = kwargs["messages"][0]["content"]
-            is_vision = any("image" in block for block in user_content)
-            if is_vision:
+            img_blocks = [b for b in user_content if "image" in b]
+            if img_blocks:
+                received_frame_bytes.append(img_blocks[0]["image"]["source"]["bytes"])
                 payload = {
-                    "action": "Person adds sugar to a bowl",
-                    "objects": ["sugar", "bowl"],
-                    "gestures": ["pouring"],
-                    "raw_observation": "Hand pours sugar into bowl.",
+                    "action": "Flipping French toast in a skillet",
+                    "actions": ["Flipping French toast", "Holding spatula"],
+                    "objects": ["French toast", "skillet", "spatula"],
+                    "gestures": ["turning wrist"],
+                    "raw_observation": "Hand uses spatula to flip bread slice in pan.",
                     "is_ambiguous": False,
                     "uncertainty_note": None,
                 }
             else:
                 payload = {
-                    "referenced_object": "Sugar",
-                    "enriched_interpretation": "Add a little more sugar to the bowl.",
+                    "referenced_object": "French toast",
+                    "enriched_interpretation": "Flip the French toast slice now.",
                     "uncertainty": None,
                 }
             return {
                 "output": {
-                    "message": {
-                        "content": [{"text": json.dumps(payload)}]
-                    }
+                    "message": {"content": [{"text": json.dumps(payload)}]}
                 }
             }
 
     config = PipelineConfig(
-        transcribe_provider="mock",
+        transcribe_provider="aws",
         vision_provider="bedrock",
         interpretation_provider="bedrock",
-        bedrock_model_id="anthropic.claude-3-5-sonnet-20241022-v2:0",
+        bedrock_model_id=DEFAULT_BEDROCK_MODEL_ID,
         vision_sample_interval_seconds=1.0,
     )
-    fake_client = FakeBedrock()
+    fake_client = FakeNovaBedrock()
+
+    class FakeTranscribe:
+        provider_name = "amazon_transcribe"
+
+        def transcribe(self, audio_path, *, video_id, language_code=None, duration_seconds=None):
+            return [
+                TranscriptSegment(
+                    timestamp_start=0.0,
+                    timestamp_end=1.8,
+                    text="Flip it now.",
+                    confidence=0.96,
+                    is_mock=False,
+                )
+            ]
+
     pipeline = AndaazSePipeline(
         config=config,
+        transcription_adapter=FakeTranscribe(),
         vision_adapter=BedrockVisionAdapter(config, bedrock_client=fake_client),
         interpreter=BedrockInterpreter(config, bedrock_client=fake_client),
     )
 
     detailed = run_video_ai_analysis(
         pipeline=pipeline,
-        video_id="vid_bedrock_aws",
+        video_id="vid_nova",
         video_result=video_result,
         language_code="en-US",
     )
-    assert detailed.output.status == "completed"
-    assert detailed.visual_observations[0].objects == ["sugar", "bowl"]
-    assert detailed.output.segments[0].original_speech == "Add a little more"
-    assert detailed.output.segments[0].enriched_interpretation == "Add a little more sugar to the bowl."
+
+    assert all(m == "amazon.nova-lite-v1:0" for m in received_models)
+    assert received_frame_bytes == expected_frame_bytes
+    assert all(o.is_mock is False and o.confidence is None for o in detailed.visual_observations)
+    assert detailed.visual_observations[0].objects == ["French toast", "skillet", "spatula"]
+    assert detailed.visual_observations[0].gestures == ["turning wrist"]
+    assert detailed.output.segments[0].original_speech == "Flip it now."
+    assert detailed.output.segments[0].enriched_interpretation == "Flip the French toast slice now."
+
+
+def test_bedrock_fails_loudly_on_access_denied_without_falling_back_to_mock(
+    test_settings: Settings,
+    sample_video_path: Path,
+) -> None:
+    processor = LocalVideoProcessor(test_settings)
+    video_result = processor.process(
+        video_id="vid_denied",
+        video_path=sample_video_path,
+        interval_seconds=1.0,
+    )
+
+    class DeniedBedrock:
+        def converse(self, **kwargs) -> dict:
+            raise ClientError(
+                {
+                    "Error": {
+                        "Code": "AccessDeniedException",
+                        "Message": "You don't have access to the model with the specified model ID.",
+                    }
+                },
+                "Converse",
+            )
+
+    config = PipelineConfig(
+        vision_provider="bedrock",
+        bedrock_model_id="amazon.nova-lite-v1:0",
+        vision_sample_interval_seconds=1.0,
+    )
+    adapter = BedrockVisionAdapter(config, bedrock_client=DeniedBedrock())
+    frames = [
+        SampledFrame(
+            frame_reference=f.frame_id,
+            timestamp=f.timestamp,
+            image_path=f.file_path,
+        )
+        for f in video_result.frames
+    ]
+
+    with pytest.raises(ConfigurationError, match="AccessDeniedException"):
+        adapter.analyze_frames(frames, video_id="vid_denied")
+
+
+def test_invalid_ai_mode_rejected_and_never_defaults_to_mock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AI_MODE", "invalid_mode")
+    with pytest.raises(ConfigurationError, match="Invalid AI_MODE"):
+        PipelineConfig.from_env()
+
+    with pytest.raises(PydanticValidationError):
+        Settings(ai_mode="invalid_mode")  # type: ignore[arg-type]
+
+
+def test_interpretation_provider_standardized_and_consistent_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AI_MODE", "aws")
+    monkeypatch.setenv("INTERPRETATION_PROVIDER", "rule_based")
+    monkeypatch.delenv("ANDAAZ_INTERPRETATION_PROVIDER", raising=False)
+    monkeypatch.delenv("BEDROCK_MODEL_ID", raising=False)
+
+    pipe_cfg = PipelineConfig.from_env()
+    assert pipe_cfg.transcribe_provider == "aws"
+    assert pipe_cfg.vision_provider == "bedrock"
+    assert pipe_cfg.interpretation_provider == "rule_based"
+
+    settings = Settings(ai_mode="aws", interpretation_provider="rule_based")
+    assert settings.interpretation_provider == "rule_based"
+    assert PipelineConfig.from_settings(settings).interpretation_provider == "rule_based"
+
+
+def test_explicit_empty_bedrock_model_id_rejected_in_aws_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AI_MODE", "aws")
+    monkeypatch.setenv("BEDROCK_MODEL_ID", "")
+    with pytest.raises(ConfigurationError, match="BEDROCK_MODEL_ID"):
+        PipelineConfig.from_env()
+
+    with pytest.raises(ConfigurationError, match="BEDROCK_MODEL_ID"):
+        PipelineConfig(vision_provider="bedrock", bedrock_model_id="  ")
+
+
+def test_bedrock_respects_requested_interval_seconds(tmp_path: Path) -> None:
+    frames: list[SampledFrame] = []
+    for idx in range(5):
+        img_path = tmp_path / f"f{idx}.jpg"
+        img_path.write_bytes(b"\xff\xd8\xff\xd9")
+        frames.append(
+            SampledFrame(
+                frame_reference=f"frame_{idx:04d}",
+                timestamp=idx * 0.5,
+                image_path=str(img_path),
+            )
+        )
+
+    called_timestamps: list[str] = []
+
+    class FakeBedrock:
+        def converse(self, **kwargs) -> dict:
+            text_block = next(b["text"] for b in kwargs["messages"][0]["content"] if "text" in b)
+            called_timestamps.append(text_block)
+            return {
+                "output": {
+                    "message": {
+                        "content": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "action": "test",
+                                        "objects": [],
+                                        "gestures": [],
+                                        "raw_observation": "test frame",
+                                        "is_ambiguous": False,
+                                        "uncertainty_note": None,
+                                    }
+                                )
+                            }
+                        ]
+                    }
+                }
+            }
+
+    config = PipelineConfig(
+        vision_provider="bedrock",
+        vision_sample_interval_seconds=2.0,
+        max_frames_for_vision=8,
+        bedrock_model_id="amazon.nova-lite-v1:0",
+    )
+    adapter = BedrockVisionAdapter(config, bedrock_client=FakeBedrock())
+
+    # Override interval to 0.5s: all 5 frames must be analyzed instead of dropping to 0.0 and 2.0
+    observations = adapter.analyze_frames(frames, video_id="vid_int", min_interval_seconds=0.5)
+    assert len(observations) == 5
+    assert [o.timestamp for o in observations] == [0.0, 0.5, 1.0, 1.5, 2.0]
+    assert len(called_timestamps) == 5
+
+
+def test_parse_transcribe_speaker_labels_fallback_format() -> None:
+    payload = {
+        "results": {
+            "speaker_labels": {
+                "segments": [
+                    {
+                        "speaker_label": "spk_0",
+                        "items": [
+                            {"start_time": "0.0", "end_time": "0.4"},
+                            {"start_time": "0.5", "end_time": "0.9"},
+                        ],
+                    },
+                    {
+                        "speaker_label": "spk_1",
+                        "items": [
+                            {"start_time": "1.0", "end_time": "1.4"},
+                        ],
+                    },
+                ]
+            },
+            "items": [
+                {"type": "pronunciation", "start_time": "0.0", "end_time": "0.4", "alternatives": [{"content": "Hello", "confidence": "0.95"}]},
+                {"type": "pronunciation", "start_time": "0.5", "end_time": "0.9", "alternatives": [{"content": "chef", "confidence": "0.91"}]},
+                {"type": "pronunciation", "start_time": "1.0", "end_time": "1.4", "alternatives": [{"content": "Ready", "confidence": "0.99"}]},
+            ],
+        }
+    }
+    segments = _parse_transcribe_payload(payload)
+    assert len(segments) == 2
+    assert segments[0].speaker_label == "spk_0"
+    assert segments[0].text == "Hello chef"
+    assert segments[1].speaker_label == "spk_1"
+    assert segments[1].text == "Ready"
+
+
+def test_transcribe_polling_clamps_sleep_to_remaining_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    audio_file = tmp_path / "audio.wav"
+    audio_file.write_bytes(b"RIFF" + b"\x00" * 64)
+
+    class FakeS3:
+        def upload_file(self, filename: str, bucket: str, key: str) -> None:
+            return None
+
+    class InProgressTranscribe:
+        def start_transcription_job(self, **kwargs) -> dict:
+            return {}
+
+        def get_transcription_job(self, TranscriptionJobName: str) -> dict:
+            return {"TranscriptionJob": {"TranscriptionJobStatus": "IN_PROGRESS"}}
+
+    sleep_calls: list[float] = []
+    now = {"t": 100.0}
+
+    def fake_monotonic() -> float:
+        return now["t"]
+
+    def fake_sleep(seconds: float) -> None:
+        sleep_calls.append(seconds)
+        now["t"] += seconds
+
+    monkeypatch.setattr("app.ai.transcription_adapter.time.monotonic", fake_monotonic)
+    monkeypatch.setattr("app.ai.transcription_adapter.time.sleep", fake_sleep)
+
+    config = PipelineConfig(
+        transcribe_provider="aws",
+        s3_bucket_name="bucket",
+        transcribe_poll_interval_seconds=2.0,
+        transcribe_timeout_seconds=3.0,
+    )
+    adapter = AmazonTranscribeAdapter(
+        config,
+        s3_client=FakeS3(),
+        transcribe_client=InProgressTranscribe(),
+    )
+    with pytest.raises(TranscriptionError, match="timed out"):
+        adapter.transcribe(audio_file, video_id="vid_timeout", language_code="en-US")
+
+    assert sleep_calls == [2.0, 1.0]
+
+
+def test_transcribe_bad_request_and_no_region_classified_as_config_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    audio_file = tmp_path / "audio.wav"
+    audio_file.write_bytes(b"RIFF" + b"\x00" * 64)
+
+    class FakeS3:
+        def upload_file(self, filename: str, bucket: str, key: str) -> None:
+            return None
+
+    class BadRequestTranscribe:
+        def start_transcription_job(self, **kwargs) -> dict:
+            raise ClientError(
+                {
+                    "Error": {
+                        "Code": "BadRequestException",
+                        "Message": "Language code is not supported.",
+                    }
+                },
+                "StartTranscriptionJob",
+            )
+
+    adapter = AmazonTranscribeAdapter(
+        PipelineConfig(transcribe_provider="aws", s3_bucket_name="bucket"),
+        s3_client=FakeS3(),
+        transcribe_client=BadRequestTranscribe(),
+    )
+    with pytest.raises(ConfigurationError, match="BadRequestException"):
+        adapter.transcribe(audio_file, video_id="vid_badreq", language_code="xx-YY")
+
+    class FakeBoto3NoRegion:
+        def client(self, service_name: str, region_name: str):
+            raise NoRegionError()
+
+    monkeypatch.setattr(AmazonTranscribeAdapter, "_import_boto3", staticmethod(lambda: FakeBoto3NoRegion()))
+    adapter_no_region = AmazonTranscribeAdapter(
+        PipelineConfig(transcribe_provider="aws", s3_bucket_name="bucket"),
+    )
+    with pytest.raises(ConfigurationError, match="NoRegionError"):
+        adapter_no_region.transcribe(audio_file, video_id="vid_noregion", language_code="en-US")
+
+
+def test_transcribe_reuses_s3_uri_without_uploading_twice() -> None:
+    class FailingUploadS3:
+        def upload_file(self, *args, **kwargs) -> None:
+            raise AssertionError("upload_file must not be called when reusing an s3:// URI")
+
+    class FakeTranscribe:
+        def __init__(self) -> None:
+            self.media_uri = None
+
+        def start_transcription_job(self, **kwargs) -> dict:
+            self.media_uri = kwargs["Media"]["MediaFileUri"]
+            return {}
+
+        def get_transcription_job(self, TranscriptionJobName: str) -> dict:
+            return {"TranscriptionJob": {"TranscriptionJobStatus": "FAILED", "FailureReason": "stop"}}
+
+    fake_tr = FakeTranscribe()
+    adapter = AmazonTranscribeAdapter(
+        PipelineConfig(transcribe_provider="aws", s3_bucket_name="bucket"),
+        s3_client=FailingUploadS3(),
+        transcribe_client=fake_tr,
+    )
+    with pytest.raises(TranscriptionError, match="stop"):
+        adapter.transcribe(
+            "s3://bucket/processed/vid_1/audio.wav",
+            video_id="vid_1",
+            language_code="en-US",
+        )
+    assert fake_tr.media_uri == "s3://bucket/processed/vid_1/audio.wav"

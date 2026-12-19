@@ -11,9 +11,10 @@ from pathlib import Path
 import time
 from typing import Any, Protocol
 import urllib.request
+from uuid import uuid4
 
 from .configuration import PipelineConfig
-from .exceptions import ConfigurationError, TranscriptionError
+from .exceptions import ConfigurationError, TranscriptionError, classify_aws_exception
 from .schemas import TranscriptSegment
 
 
@@ -35,10 +36,11 @@ class TranscriptionAdapter(Protocol):
 
 
 class MockTranscriptionAdapter:
-    """Credential-free mock transcription adapter for cooking demonstrations.
+    """Credential-free mock transcription adapter.
 
-    All emitted segments are flagged with is_mock=True so mock output is
-    always distinguishable from live cloud transcription.
+    Never fabricates domain-specific dialogue (e.g. cooking lines). All emitted
+    segments are clearly labeled as mock placeholders with is_mock=True so mock
+    output can never masquerade as real speech recognition.
     """
 
     provider_name = "mock"
@@ -54,86 +56,145 @@ class MockTranscriptionAdapter:
         language_code: str | None = None,
         duration_seconds: float | None = None,
     ) -> list[TranscriptSegment]:
-        _ = (audio_path, video_id, language_code)
-
         if self._custom_segments is not None:
             for seg in self._custom_segments:
                 seg.validate()
             return list(self._custom_segments)
 
-        # When running against a real short uploaded video (< 46s), place mock
-        # segments cleanly inside the video's actual duration with separation so
-        # sampled OpenCV frames align deterministically.
-        if duration_seconds is not None and duration_seconds > 0 and duration_seconds < 46.0:
-            dur = round(duration_seconds, 2)
-            seg1_end = round(min(1.5, max(0.3, dur * 0.2)), 2)
-            seg2_start = round(min(dur, max(seg1_end + 0.6, dur * 0.5)), 2)
-            return [
-                TranscriptSegment(
-                    timestamp_start=0.0,
-                    timestamp_end=seg1_end,
-                    text="Add a little more",
-                    confidence=None,
-                    speaker_label="spk_0",
-                    is_mock=True,
-                ),
-                TranscriptSegment(
-                    timestamp_start=seg2_start,
-                    timestamp_end=max(seg2_start, dur),
-                    text="Just a pinch of this one.",
-                    confidence=None,
-                    speaker_label="spk_0",
-                    is_mock=True,
-                ),
-            ]
+        lang = (language_code or "en-US").strip() or "en-US"
+        end_ts = max(1.0, round(duration_seconds, 2)) if duration_seconds and duration_seconds > 0 else 1.0
+        audio_note = (
+            f"audio '{Path(str(audio_path)).name}' extracted"
+            if audio_path is not None
+            else "no audio input"
+        )
 
         return [
             TranscriptSegment(
-                timestamp_start=2.0,
-                timestamp_end=6.0,
-                text="Keep it moving slowly so nothing sticks.",
+                timestamp_start=0.0,
+                timestamp_end=end_ts,
+                text=(
+                    f"[MOCK TRANSCRIPT] Speech transcription is disabled in mock mode "
+                    f"(video_id={video_id}, language={lang}, {audio_note}). "
+                    "Set AI_MODE=aws to transcribe actual audio with Amazon Transcribe."
+                ),
                 confidence=None,
+                speaker_label="mock_placeholder",
                 is_mock=True,
-            ),
-            TranscriptSegment(
-                timestamp_start=12.0,
-                timestamp_end=15.0,
-                text="Add a little more",
-                confidence=None,
-                is_mock=True,
-            ),
-            TranscriptSegment(
-                timestamp_start=21.0,
-                timestamp_end=25.5,
-                text="Turn it down right about here.",
-                confidence=None,
-                is_mock=True,
-            ),
-            TranscriptSegment(
-                timestamp_start=31.0,
-                timestamp_end=35.0,
-                text="Just a pinch of this one.",
-                confidence=None,
-                is_mock=True,
-            ),
-            TranscriptSegment(
-                timestamp_start=41.0,
-                timestamp_end=46.0,
-                text="Let it rest for two minutes before serving.",
-                confidence=None,
-                is_mock=True,
-            ),
+            )
         ]
+
+
+def _extract_speaker_label_lookup(results: dict[str, Any]) -> dict[tuple[str, str], str]:
+    """Map (start_time, end_time) pairs from results.speaker_labels to speaker_label."""
+    lookup: dict[tuple[str, str], str] = {}
+    speaker_labels = results.get("speaker_labels") or {}
+    for seg in speaker_labels.get("segments") or []:
+        seg_label = seg.get("speaker_label")
+        for item in seg.get("items") or []:
+            start_s = item.get("start_time")
+            end_s = item.get("end_time")
+            label = item.get("speaker_label") or seg_label
+            if start_s is not None and end_s is not None and label:
+                lookup[(str(start_s), str(end_s))] = str(label)
+    return lookup
+
+
+def _build_segments_from_items(
+    items: list[dict[str, Any]],
+    *,
+    speaker_lookup: dict[tuple[str, str], str] | None = None,
+) -> list[TranscriptSegment]:
+    """Group Amazon Transcribe word items into timestamped segments when audio_segments is absent."""
+    segments: list[TranscriptSegment] = []
+    words: list[str] = []
+    confs: list[float] = []
+    seg_start: float | None = None
+    seg_end: float | None = None
+    last_speaker: str | None = None
+
+    def _flush() -> None:
+        nonlocal words, confs, seg_start, seg_end
+        text = "".join(words).strip()
+        if text:
+            avg_conf = round(sum(confs) / len(confs), 4) if confs else None
+            seg = TranscriptSegment(
+                timestamp_start=seg_start,
+                timestamp_end=seg_end,
+                text=text,
+                confidence=avg_conf,
+                speaker_label=last_speaker,
+                is_mock=False,
+            )
+            seg.validate()
+            segments.append(seg)
+        words = []
+        confs = []
+        seg_start = None
+        seg_end = None
+
+    for item in items:
+        item_type = item.get("type")
+        alts = item.get("alternatives") or []
+        content = str(alts[0].get("content", "")) if alts else ""
+        if not content:
+            continue
+
+        if item_type == "punctuation":
+            words.append(content)
+            if content in {".", "!", "?", "।"}:
+                _flush()
+            continue
+
+        if item_type == "pronunciation":
+            start_raw = item.get("start_time")
+            end_raw = item.get("end_time")
+            start_val = float(start_raw) if start_raw is not None else None
+            end_val = float(end_raw) if end_raw is not None else start_val
+            speaker = item.get("speaker_label")
+            if not speaker and speaker_lookup and start_raw is not None and end_raw is not None:
+                speaker = speaker_lookup.get((str(start_raw), str(end_raw)))
+
+            if (
+                words
+                and (
+                    (speaker and last_speaker and str(speaker) != last_speaker)
+                    or (seg_end is not None and start_val is not None and start_val - seg_end > 1.5)
+                )
+            ):
+                _flush()
+
+            if seg_start is None:
+                seg_start = start_val
+            if end_val is not None:
+                seg_end = end_val
+            if speaker:
+                last_speaker = str(speaker)
+
+            if words:
+                words.append(f" {content}")
+            else:
+                words.append(content)
+
+            conf_raw = alts[0].get("confidence") if alts else None
+            if conf_raw is not None:
+                try:
+                    confs.append(float(conf_raw))
+                except (TypeError, ValueError):
+                    pass
+
+    _flush()
+    return segments
 
 
 def _parse_transcribe_payload(payload: dict[str, Any]) -> list[TranscriptSegment]:
     """Parse Amazon Transcribe JSON output into verbatim timestamped segments."""
     results = payload.get("results") or {}
     raw_segments = results.get("audio_segments")
+    items = results.get("items") or []
     segments: list[TranscriptSegment] = []
 
     if isinstance(raw_segments, list) and raw_segments:
-        items = results.get("items") or []
         item_conf_by_time: list[tuple[float, float, float]] = []
         for item in items:
             if item.get("type") != "pronunciation":
@@ -177,29 +238,22 @@ def _parse_transcribe_payload(payload: dict[str, Any]) -> list[TranscriptSegment
             segments.append(seg)
         return segments
 
+    if items:
+        speaker_lookup = _extract_speaker_label_lookup(results)
+        item_segments = _build_segments_from_items(items, speaker_lookup=speaker_lookup)
+        if item_segments:
+            return item_segments
+
     transcripts = results.get("transcripts") or []
     full_text = str(transcripts[0].get("transcript", "")).strip() if transcripts else ""
     if not full_text:
         return []
 
-    items = [i for i in (results.get("items") or []) if i.get("type") == "pronunciation"]
-    start = float(items[0]["start_time"]) if items and "start_time" in items[0] else None
-    end = float(items[-1]["end_time"]) if items and "end_time" in items[-1] else None
-    confs = []
-    for item in items:
-        alts = item.get("alternatives") or []
-        if alts and "confidence" in alts[0]:
-            try:
-                confs.append(float(alts[0]["confidence"]))
-            except (TypeError, ValueError):
-                pass
-    avg_conf = round(sum(confs) / len(confs), 4) if confs else None
-
     seg = TranscriptSegment(
-        timestamp_start=start,
-        timestamp_end=end,
+        timestamp_start=None,
+        timestamp_end=None,
         text=full_text,
-        confidence=avg_conf,
+        confidence=None,
         speaker_label=None,
         is_mock=False,
     )
@@ -208,7 +262,7 @@ def _parse_transcribe_payload(payload: dict[str, Any]) -> list[TranscriptSegment
 
 
 class AmazonTranscribeAdapter:
-    """Amazon Transcribe batch transcription adapter (optional AWS mode)."""
+    """Amazon Transcribe batch transcription adapter (explicit AWS mode)."""
 
     provider_name = "amazon_transcribe"
 
@@ -230,7 +284,7 @@ class AmazonTranscribeAdapter:
         except ImportError as exc:
             raise ConfigurationError(
                 "boto3 is required for Amazon Transcribe mode. "
-                "Install it with `pip install boto3` or use mock mode."
+                "Install it with `pip install boto3` or use AI_MODE=mock."
             ) from exc
         return boto3
 
@@ -248,18 +302,31 @@ class AmazonTranscribeAdapter:
 
         if not self._config.s3_bucket_name:
             raise ConfigurationError(
-                "S3_BUCKET_NAME must be set when passing a local audio file to Amazon Transcribe."
+                "S3_BUCKET_NAME must be configured when using Amazon Transcribe with local audio."
             )
 
         media_format = local_path.suffix.lstrip(".").lower() or "wav"
         object_key = f"{self._config.s3_input_prefix.strip('/')}/{video_id}/{local_path.name}"
-        s3 = self._s3_client or self._import_boto3().client(
-            "s3", region_name=self._config.aws_region
-        )
+        if self._s3_client is not None:
+            s3 = self._s3_client
+        else:
+            boto3_mod = self._import_boto3()
+            try:
+                s3 = boto3_mod.client("s3", region_name=self._config.aws_region)
+            except Exception as exc:
+                raise classify_aws_exception(
+                    exc,
+                    service="Amazon S3 (client init)",
+                    runtime_error_cls=TranscriptionError,
+                ) from exc
         try:
             s3.upload_file(str(local_path), self._config.s3_bucket_name, object_key)
         except Exception as exc:
-            raise TranscriptionError(f"Failed to upload audio to S3: {exc}") from exc
+            raise classify_aws_exception(
+                exc,
+                service="Amazon S3 (Transcribe input upload)",
+                runtime_error_cls=TranscriptionError,
+            ) from exc
 
         return f"s3://{self._config.s3_bucket_name}/{object_key}", media_format
 
@@ -273,15 +340,31 @@ class AmazonTranscribeAdapter:
     ) -> list[TranscriptSegment]:
         _ = duration_seconds
         if audio_path is None:
-            raise TranscriptionError("No audio input provided to Amazon Transcribe adapter.")
+            raise TranscriptionError(
+                "No audio stream was extracted from this video; Amazon Transcribe requires an audio track."
+            )
 
         media_uri, media_format = self._resolve_media_uri(audio_path, video_id)
-        lang = language_code or self._config.language_code
-        job_name = f"andaaz-se-{video_id}-{int(time.time())}"
+        lang = (language_code or self._config.language_code).strip()
+        if not lang:
+            raise ConfigurationError("A valid language_code (e.g. en-US, en-IN, hi-IN) is required.")
 
-        transcribe_client = self._transcribe_client or self._import_boto3().client(
-            "transcribe", region_name=self._config.aws_region
-        )
+        job_name = f"andaaz-se-{video_id}-{uuid4().hex[:8]}"
+        if self._transcribe_client is not None:
+            transcribe_client = self._transcribe_client
+        else:
+            boto3_mod = self._import_boto3()
+            try:
+                transcribe_client = boto3_mod.client(
+                    "transcribe", region_name=self._config.aws_region
+                )
+            except Exception as exc:
+                raise classify_aws_exception(
+                    exc,
+                    service="Amazon Transcribe (client init)",
+                    runtime_error_cls=TranscriptionError,
+                ) from exc
+
         try:
             transcribe_client.start_transcription_job(
                 TranscriptionJobName=job_name,
@@ -291,25 +374,37 @@ class AmazonTranscribeAdapter:
                 Settings={"ShowSpeakerLabels": True, "MaxSpeakerLabels": 4},
             )
         except Exception as exc:
-            raise TranscriptionError(f"Failed to start Amazon Transcribe job: {exc}") from exc
+            raise classify_aws_exception(
+                exc,
+                service="Amazon Transcribe",
+                runtime_error_cls=TranscriptionError,
+            ) from exc
 
         deadline = time.monotonic() + self._config.transcribe_timeout_seconds
         transcript_uri: str | None = None
-        while time.monotonic() <= deadline:
+        while True:
             try:
                 response = transcribe_client.get_transcription_job(TranscriptionJobName=job_name)
                 job = response["TranscriptionJob"]
                 status = job["TranscriptionJobStatus"]
             except Exception as exc:
-                raise TranscriptionError(f"Error polling transcription job {job_name}: {exc}") from exc
+                raise classify_aws_exception(
+                    exc,
+                    service="Amazon Transcribe",
+                    runtime_error_cls=TranscriptionError,
+                ) from exc
 
             if status == "COMPLETED":
                 transcript_uri = job.get("Transcript", {}).get("TranscriptFileUri")
                 break
             if status == "FAILED":
                 reason = job.get("FailureReason", "Unknown Amazon Transcribe failure")
-                raise TranscriptionError(f"Amazon Transcribe job failed: {reason}")
-            time.sleep(self._config.transcribe_poll_interval_seconds)
+                raise TranscriptionError(f"Amazon Transcribe job failed ({lang}): {reason}")
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(self._config.transcribe_poll_interval_seconds, remaining))
 
         if not transcript_uri:
             raise TranscriptionError(
@@ -325,7 +420,9 @@ class AmazonTranscribeAdapter:
 
         segments = _parse_transcribe_payload(payload)
         if not segments:
-            raise TranscriptionError("Amazon Transcribe returned an empty transcript.")
+            raise TranscriptionError(
+                f"Amazon Transcribe returned no spoken segments for language '{lang}'."
+            )
         return segments
 
 

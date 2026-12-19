@@ -38,6 +38,27 @@ _DEICTIC_CUES = {
     "turn it down",
     "turn it up",
     "keep it",
+    # Hindi / Hinglish deictic cues (hi-IN / en-IN)
+    "yeh",
+    "ye",
+    "woh",
+    "wo",
+    "iska",
+    "uska",
+    "isme",
+    "usme",
+    "idhar",
+    "udhar",
+    "thoda",
+    "aur",
+    "यह",
+    "वह",
+    "यहाँ",
+    "वहाँ",
+    "थोड़ा",
+    "और",
+    "इसमें",
+    "उसमें",
 }
 
 # Action keyword families mapping spoken verbs/cues to visual action words
@@ -64,13 +85,17 @@ _STOPWORDS = {
 
 
 def _tokenize(text: str) -> set[str]:
-    return {w for w in re.findall(r"[a-z]+", text.lower()) if len(w) > 1 and w not in _STOPWORDS}
+    return {
+        w
+        for w in re.findall(r"[^\W\d_]{2,}", text.lower())
+        if w not in _STOPWORDS
+    }
 
 
 def has_deictic_cue(text: str) -> bool:
     """Return True when spoken text contains context-dependent references."""
     lower = text.lower()
-    words = set(re.findall(r"[a-z]+", lower))
+    words = set(re.findall(r"[^\W\d_]+", lower))
     for cue in _DEICTIC_CUES:
         if " " in cue:
             if cue in lower:

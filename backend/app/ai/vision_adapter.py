@@ -1,4 +1,4 @@
-"""Visual understanding adapters (local mock and Amazon Bedrock vision).
+"""Visual understanding adapters (local mock and Amazon Bedrock Nova vision).
 
 Accepts sampled frames and timestamps produced by the backend video processor.
 Does NOT implement a duplicate video decoding or frame extraction pipeline.
@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .configuration import PipelineConfig
-from .exceptions import ConfigurationError, VisionAnalysisError
+from .exceptions import ConfigurationError, VisionAnalysisError, classify_aws_exception
 from .schemas import SampledFrame, VisualObservation
 
 
@@ -49,6 +49,7 @@ class VisionAdapter(Protocol):
         frames: list[SampledFrame],
         *,
         video_id: str,
+        min_interval_seconds: float | None = None,
     ) -> list[VisualObservation]:
         """Return factual visual observations for the provided sampled frames."""
         ...
@@ -74,7 +75,13 @@ def _inspect_disk_frame(frame: SampledFrame) -> str | None:
 
 
 class MockVisionAdapter:
-    """Credential-free mock vision adapter for cooking demonstration testing."""
+    """Credential-free mock vision adapter.
+
+    Never fabricates objects, gestures, or actions (e.g. sugar/batter/spoons).
+    When no custom unit-test observations are injected, emits clearly labeled
+    [MOCK VISION] placeholders marked is_mock=True and is_ambiguous=True so
+    mock output can never masquerade as real visual analysis.
+    """
 
     provider_name = "mock"
 
@@ -86,141 +93,75 @@ class MockVisionAdapter:
         frames: list[SampledFrame],
         *,
         video_id: str,
+        min_interval_seconds: float | None = None,
     ) -> list[VisualObservation]:
-        _ = video_id
+        _ = (video_id, min_interval_seconds)
         if self._custom_observations is not None:
             for obs in self._custom_observations:
                 obs.validate()
             return list(self._custom_observations)
 
-        defaults = [
-            VisualObservation(
-                timestamp=3.4,
-                frame_reference="frame_002",
-                action="Person stirs batter clockwise with a wooden spoon",
-                objects=["wooden spoon", "bowl", "batter"],
-                gestures=["circular stirring motion"],
-                raw_observation="Hand holds a wooden spoon moving slowly inside a bowl.",
-                confidence=None,
-                is_ambiguous=False,
-                uncertainty_note=None,
-                is_mock=True,
-            ),
-            VisualObservation(
-                timestamp=12.5,
-                frame_reference="frame_001",
-                action="Person adds sugar to a bowl",
-                objects=["sugar", "bowl", "spoon"],
-                gestures=["pouring motion"],
-                raw_observation="Hand tilts a spoon pouring white granules from a labelled sugar jar into a bowl.",
-                confidence=None,
-                is_ambiguous=False,
-                uncertainty_note=None,
-                is_mock=True,
-            ),
-            VisualObservation(
-                timestamp=22.8,
-                frame_reference="frame_003",
-                action="Person turns the stovetop dial toward the low flame position",
-                objects=["stovetop dial", "burner"],
-                gestures=["turning dial counter-clockwise"],
-                raw_observation="Hand rotates the gas knob toward LOW while flame height decreases.",
-                confidence=None,
-                is_ambiguous=False,
-                uncertainty_note=None,
-                is_mock=True,
-            ),
-            VisualObservation(
-                timestamp=32.6,
-                frame_reference="frame_004",
-                action="Person reaches toward a small jar partially obscured by steam",
-                objects=[],
-                gestures=["reaching toward jar"],
-                raw_observation="Jar silhouette visible, but rising steam occludes the container label.",
-                confidence=None,
-                is_ambiguous=True,
-                uncertainty_note=(
-                    "Steam and hand position occlude the container label; "
-                    "the specific ingredient cannot be confirmed from visual evidence."
-                ),
-                is_mock=True,
-            ),
-        ]
-
         if not frames:
-            return defaults
+            return [
+                VisualObservation(
+                    timestamp=0.0,
+                    frame_reference="mock_frame_0000",
+                    action=None,
+                    objects=[],
+                    gestures=[],
+                    raw_observation=(
+                        "[MOCK VISION] Visual frame analysis is disabled in mock mode; "
+                        "no video frames were analyzed."
+                    ),
+                    confidence=None,
+                    is_ambiguous=True,
+                    uncertainty_note=(
+                        "Mock mode does not inspect video content. "
+                        "Set AI_MODE=aws for Amazon Bedrock Nova vision analysis."
+                    ),
+                    is_mock=True,
+                )
+            ]
 
-        # Cycle order for real OpenCV-extracted local frames on disk:
-        # start with clear sugar-adding observation, then uncertain steam-occluded jar, etc.
-        extracted_cycle = [defaults[1], defaults[3], defaults[0], defaults[2]]
-
-        matched: list[VisualObservation] = []
-        for idx, frame in enumerate(frames):
+        observations: list[VisualObservation] = []
+        for frame in frames:
             frame.validate()
-            by_ref = next((o for o in defaults if o.frame_reference == frame.frame_reference), None)
-            if by_ref:
-                matched.append(
-                    VisualObservation(
-                        timestamp=frame.timestamp,
-                        frame_reference=frame.frame_reference,
-                        action=by_ref.action,
-                        objects=list(by_ref.objects),
-                        gestures=list(by_ref.gestures),
-                        raw_observation=by_ref.raw_observation,
-                        confidence=by_ref.confidence,
-                        is_ambiguous=by_ref.is_ambiguous,
-                        uncertainty_note=by_ref.uncertainty_note,
-                        is_mock=True,
-                    )
-                )
-                continue
-
             dims = _inspect_disk_frame(frame)
-            if dims is not None:
-                template = extracted_cycle[idx % len(extracted_cycle)]
-                matched.append(
-                    VisualObservation(
-                        timestamp=frame.timestamp,
-                        frame_reference=frame.frame_reference,
-                        action=template.action,
-                        objects=list(template.objects),
-                        gestures=list(template.gestures),
-                        raw_observation=f"[Mock Vision {dims}] {template.raw_observation}",
-                        confidence=None,
-                        is_ambiguous=template.is_ambiguous,
-                        uncertainty_note=template.uncertainty_note,
-                        is_mock=True,
-                    )
-                )
-                continue
-
-            # Never fabricate an action/object for an unknown synthetic frame
-            matched.append(
+            dim_note = f" ({dims})" if dims else ""
+            observations.append(
                 VisualObservation(
                     timestamp=frame.timestamp,
                     frame_reference=frame.frame_reference,
                     action=None,
                     objects=[],
                     gestures=[],
-                    raw_observation="Mock adapter has no scripted observation for this frame.",
+                    raw_observation=(
+                        f"[MOCK VISION] Visual analysis disabled in mock mode for "
+                        f"{frame.frame_reference}{dim_note} at {frame.timestamp:.2f}s; "
+                        "actual frame content was not analyzed."
+                    ),
                     confidence=None,
                     is_ambiguous=True,
-                    uncertainty_note="Insufficient visual evidence in mock mode for this frame.",
+                    uncertainty_note=(
+                        "Mock mode does not inspect video frames. "
+                        "Set AI_MODE=aws for Amazon Bedrock Nova vision analysis."
+                    ),
                     is_mock=True,
                 )
             )
-        return matched
+        return observations
 
 
 VISION_SYSTEM_PROMPT = (
     "You are a factual visual analyst for multimodal video transcription. "
     "Describe ONLY what is directly visible in the single video frame. "
-    "Do NOT guess unseen ingredients, labels, or off-camera context. "
-    "If an object or label is blurry, obscured, or unclear, leave objects empty "
-    "or omit the uncertain item, set is_ambiguous to true, and explain why in uncertainty_note. "
+    "Do NOT guess unseen items, ingredients, labels, or off-camera context. "
+    "If an object, text, or action is blurry, obscured, or unclear, omit uncertain items, "
+    "set is_ambiguous to true, and explain why in uncertainty_note. "
     "Respond ONLY with valid JSON containing keys: "
-    "action (string or null), objects (array of strings), gestures (array of strings), "
-    "raw_observation (string), is_ambiguous (boolean), uncertainty_note (string or null)."
+    "action (string or null), actions (array of strings), objects (array of strings), "
+    "gestures (array of strings), raw_observation (string), is_ambiguous (boolean), "
+    "uncertainty_note (string or null)."
 )
 
 
@@ -254,6 +195,11 @@ def _parse_json_object(raw_text: str) -> dict[str, Any]:
         cleaned = cleaned.strip("`").strip()
         if cleaned.lower().startswith("json"):
             cleaned = cleaned[4:].strip()
+    else:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            cleaned = cleaned[start : end + 1]
     try:
         parsed = json.loads(cleaned)
     except json.JSONDecodeError as exc:
@@ -264,7 +210,7 @@ def _parse_json_object(raw_text: str) -> dict[str, Any]:
 
 
 class BedrockVisionAdapter:
-    """Amazon Bedrock vision adapter using the Converse API."""
+    """Amazon Bedrock vision adapter (Amazon Nova multimodal via Converse API)."""
 
     provider_name = "bedrock"
 
@@ -280,7 +226,7 @@ class BedrockVisionAdapter:
     def _get_client(self) -> Any:
         if not self._config.bedrock_model_id:
             raise ConfigurationError(
-                "BEDROCK_MODEL_ID must be set to use the Amazon Bedrock vision adapter."
+                "BEDROCK_MODEL_ID must be set to use Amazon Bedrock vision (e.g. amazon.nova-lite-v1:0)."
             )
         if self._bedrock_client is not None:
             return self._bedrock_client
@@ -289,20 +235,33 @@ class BedrockVisionAdapter:
         except ImportError as exc:
             raise ConfigurationError(
                 "boto3 is required for Amazon Bedrock mode. "
-                "Install it with `pip install boto3` or use mock mode."
+                "Install it with `pip install boto3` or use AI_MODE=mock."
             ) from exc
-        return boto3.client("bedrock-runtime", region_name=self._config.aws_region)
+        try:
+            return boto3.client("bedrock-runtime", region_name=self._config.aws_region)
+        except Exception as exc:
+            raise classify_aws_exception(
+                exc,
+                service="Amazon Bedrock Vision (client init)",
+                runtime_error_cls=VisionAnalysisError,
+            ) from exc
 
     def analyze_frames(
         self,
         frames: list[SampledFrame],
         *,
         video_id: str,
+        min_interval_seconds: float | None = None,
     ) -> list[VisualObservation]:
         _ = video_id
+        effective_interval = (
+            min_interval_seconds
+            if min_interval_seconds is not None
+            else self._config.vision_sample_interval_seconds
+        )
         selected = select_meaningful_frames(
             frames,
-            min_interval_seconds=self._config.vision_sample_interval_seconds,
+            min_interval_seconds=effective_interval,
             max_frames=self._config.max_frames_for_vision,
         )
         if not selected:
@@ -333,11 +292,13 @@ class BedrockVisionAdapter:
                             ],
                         }
                     ],
-                    inferenceConfig={"temperature": 0.0, "maxTokens": 400},
+                    inferenceConfig={"temperature": 0.0, "maxTokens": 450},
                 )
             except Exception as exc:
-                raise VisionAnalysisError(
-                    f"Bedrock vision call failed for {frame.frame_reference}: {exc}"
+                raise classify_aws_exception(
+                    exc,
+                    service=f"Amazon Bedrock Vision ({self._config.bedrock_model_id})",
+                    runtime_error_cls=VisionAnalysisError,
                 ) from exc
 
             blocks = response.get("output", {}).get("message", {}).get("content", [])
@@ -350,10 +311,21 @@ class BedrockVisionAdapter:
             parsed = _parse_json_object("\n".join(text_parts))
             objects_raw = parsed.get("objects")
             gestures_raw = parsed.get("gestures")
+            actions_raw = parsed.get("actions")
+
+            primary_action = (
+                parsed.get("action").strip()
+                if isinstance(parsed.get("action"), str) and parsed.get("action").strip()
+                else None
+            )
+            if primary_action is None and isinstance(actions_raw, list):
+                cleaned_actions = [str(a).strip() for a in actions_raw if str(a).strip()]
+                primary_action = "; ".join(cleaned_actions) if cleaned_actions else None
+
             obs = VisualObservation(
                 timestamp=frame.timestamp,
                 frame_reference=frame.frame_reference,
-                action=parsed.get("action") if isinstance(parsed.get("action"), str) else None,
+                action=primary_action,
                 objects=[str(o).strip() for o in objects_raw if str(o).strip()]
                 if isinstance(objects_raw, list)
                 else [],
@@ -365,6 +337,7 @@ class BedrockVisionAdapter:
                     if isinstance(parsed.get("raw_observation"), str)
                     else None
                 ),
+                # Never fabricate confidence scores when the model does not emit one
                 confidence=None,
                 is_ambiguous=bool(parsed.get("is_ambiguous", False)),
                 uncertainty_note=(

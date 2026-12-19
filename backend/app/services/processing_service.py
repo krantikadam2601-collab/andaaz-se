@@ -43,11 +43,23 @@ class ProcessingService:
         self._settings = settings
         self._ai_pipeline = ai_pipeline
 
-    def _is_mock_mode(self) -> bool:
-        return (
-            self._settings.transcribe_backend == "mock"
-            or self._settings.bedrock_backend == "mock"
+    def _validate_aws_ai_config(self) -> None:
+        """Fail fast before media extraction or paid AWS calls if config is incomplete."""
+        if self._settings.transcribe_backend == "aws" and not self._settings.s3_bucket_name.strip():
+            raise ConfigurationError(
+                "S3_BUCKET_NAME must be configured when using Amazon Transcribe with local audio."
+            )
+        uses_bedrock = (
+            self._settings.bedrock_backend == "aws"
+            or self._settings.interpretation_provider in {"aws", "bedrock"}
         )
+        if uses_bedrock and not self._settings.bedrock_model_id.strip():
+            raise ConfigurationError(
+                "BEDROCK_MODEL_ID must be configured when using Amazon Bedrock vision (e.g. amazon.nova-lite-v1:0)."
+            )
+
+    def _is_mock_mode(self) -> bool:
+        return self._settings.uses_mock_ai
 
     def enqueue_processing(
         self,
@@ -205,11 +217,30 @@ class ProcessingService:
                 updated_at=updated["updated_at"],
             )
 
+        try:
+            self._validate_aws_ai_config()
+        except ConfigurationError as exc:
+            self._state.update_status(
+                video_id,
+                status=VideoStatus.FAILED,
+                progress_stage="ai_configuration_error",
+                error=str(exc),
+                is_placeholder=self._is_mock_mode(),
+            )
+            if raise_on_error:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=str(exc),
+                ) from exc
+            logger.warning("AI configuration error for %s: %s", video_id, exc)
+            return self._failed_process_response(video_id, "ai_configuration_error", str(exc))
+
         self._state.update_status(
             video_id,
             status=VideoStatus.PROCESSING,
             progress_stage="extracting_media",
             error=None,
+            is_placeholder=self._is_mock_mode(),
         )
 
         try:
@@ -218,7 +249,7 @@ class ProcessingService:
                 video_path=storage_path,
                 interval_seconds=interval_seconds,
             )
-            self._storage.sync_processed_dir(
+            synced_uris = self._storage.sync_processed_dir(
                 video_id, Path(processing_result.output_dir)
             )
         except FFmpegNotFoundError as exc:
@@ -288,6 +319,8 @@ class ProcessingService:
                 video_id=video_id,
                 video_result=processing_result,
                 language_code=str(record["language_code"]),
+                audio_uri=(synced_uris or {}).get("audio.wav"),
+                frame_sample_interval_seconds=interval_seconds,
                 stage_callback=_on_stage,
             )
         except ConfigurationError as exc:
@@ -359,29 +392,46 @@ class ProcessingService:
         )
         self._state.save_transcript(video_id, transcript)
 
-        final_stage = (
-            "completed_with_incomplete_vision"
-            if detailed.output.status == "incomplete"
-            else "completed"
-        )
+        is_incomplete = detailed.output.status == "incomplete"
+        incomplete_error = None
+        if is_incomplete:
+            notes = [
+                seg.uncertainty
+                for seg in transcript.enriched_interpretations
+                if seg.uncertainty and "Visual analysis unavailable" in seg.uncertainty
+            ]
+            incomplete_error = (
+                notes[0]
+                if notes
+                else "Visual analysis failed; only verbatim speech transcription is available."
+            )
+
+        final_status = VideoStatus.INCOMPLETE if is_incomplete else VideoStatus.COMPLETED
+        final_stage = "incomplete_vision" if is_incomplete else "completed"
         updated = self._state.update_status(
             video_id,
-            status=VideoStatus.COMPLETED,
+            status=final_status,
             progress_stage=final_stage,
-            is_placeholder=self._is_mock_mode(),
+            error=incomplete_error,
+            is_placeholder=transcript.is_placeholder,
         )
 
         adapter_note = (
-            "mock Transcribe + Vision adapters"
-            if self._is_mock_mode()
+            "mock Transcribe + Vision adapters (no real video/audio analysis)"
+            if transcript.is_placeholder
             else "Amazon Transcribe + Amazon Bedrock adapters"
+        )
+        message = (
+            f"Transcription preserved, but visual analysis failed: {incomplete_error}"
+            if is_incomplete
+            else f"Video processing and multimodal analysis completed using {adapter_note}."
         )
         return ProcessResponse(
             video_id=video_id,
             status=VideoStatus(updated["status"]),
             progress_stage=updated["progress_stage"],
-            is_placeholder=self._is_mock_mode(),
-            message=f"Video processing and multimodal analysis completed using {adapter_note}.",
+            is_placeholder=transcript.is_placeholder,
+            message=message,
             output_dir=processing_result.output_dir,
             metadata=processing_result.metadata,
             frame_count_sampled=len(processing_result.frames),
@@ -440,7 +490,7 @@ class ProcessingService:
             )
 
         current_status = VideoStatus(record["status"])
-        if current_status != VideoStatus.COMPLETED:
+        if current_status not in {VideoStatus.COMPLETED, VideoStatus.INCOMPLETE}:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Transcript is not ready (current status: '{current_status.value}'). Call POST /process/{video_id} first.",

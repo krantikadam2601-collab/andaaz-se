@@ -64,6 +64,7 @@ class AndaazSePipeline:
         visual_observations: list[VisualObservation] | None = None,
         language_code: str | None = None,
         duration_seconds: float | None = None,
+        frame_sample_interval_seconds: float | None = None,
         stage_callback: Callable[[str], None] | None = None,
     ) -> DetailedPipelineResult:
         """Execute the multimodal pipeline and return both intermediate and contract outputs."""
@@ -125,10 +126,18 @@ class AndaazSePipeline:
             elif sampled_frames is not None:
                 for frame in sampled_frames:
                     frame.validate()
-                observations = self.vision_adapter.analyze_frames(
-                    sampled_frames,
-                    video_id=clean_video_id,
-                )
+                try:
+                    observations = self.vision_adapter.analyze_frames(
+                        sampled_frames,
+                        video_id=clean_video_id,
+                        min_interval_seconds=frame_sample_interval_seconds,
+                    )
+                except TypeError:
+                    # Support custom adapters whose analyze_frames() omits min_interval_seconds
+                    observations = self.vision_adapter.analyze_frames(
+                        sampled_frames,
+                        video_id=clean_video_id,
+                    )
             elif self.vision_adapter.provider_name == "mock":
                 observations = self.vision_adapter.analyze_frames(
                     [],
@@ -193,6 +202,7 @@ class AndaazSePipeline:
         visual_observations: list[VisualObservation] | None = None,
         language_code: str | None = None,
         duration_seconds: float | None = None,
+        frame_sample_interval_seconds: float | None = None,
     ) -> PipelineOutput:
         """Execute the multimodal pipeline and return a validated PipelineOutput."""
         return self.run_detailed(
@@ -203,6 +213,7 @@ class AndaazSePipeline:
             visual_observations=visual_observations,
             language_code=language_code,
             duration_seconds=duration_seconds,
+            frame_sample_interval_seconds=frame_sample_interval_seconds,
         ).output
 
     def run_as_dict(self, **kwargs: Any) -> dict[str, Any]:

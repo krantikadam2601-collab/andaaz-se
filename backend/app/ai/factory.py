@@ -20,12 +20,12 @@ from app.models.transcript import (
 )
 
 
-def build_pipeline_config(settings: Settings, *, language_code: str = "en-US") -> PipelineConfig:
+def build_pipeline_config(settings: Settings, *, language_code: str | None = None) -> PipelineConfig:
     """Create a validated PipelineConfig from backend Settings."""
     return PipelineConfig.from_settings(settings, language_code=language_code)
 
 
-def build_ai_pipeline(settings: Settings, *, language_code: str = "en-US") -> AndaazSePipeline:
+def build_ai_pipeline(settings: Settings, *, language_code: str | None = None) -> AndaazSePipeline:
     """Instantiate AndaazSePipeline configured from backend Settings."""
     config = build_pipeline_config(settings, language_code=language_code)
     return AndaazSePipeline(config=config)
@@ -103,8 +103,9 @@ def to_transcript_response(
     ]
 
     enrichments: list[EnrichedInterpretation] = []
-    for idx, (spoken_seg, out_seg) in enumerate(
-        zip(spoken_segments, detailed.output.segments, strict=True),
+    any_mock_vision = any(o.is_mock for o in detailed.visual_observations)
+    for idx, (raw_seg, spoken_seg, out_seg) in enumerate(
+        zip(detailed.transcript_segments, spoken_segments, detailed.output.segments, strict=True),
         start=1,
     ):
         evidence_list: list[VisualEvidence] = []
@@ -133,6 +134,12 @@ def to_transcript_response(
             if out_seg.enriched_interpretation is not None
             else out_seg.original_speech
         )
+        uncertainty = out_seg.uncertainty
+        if not uncertainty and (raw_seg.is_mock or any_mock_vision):
+            uncertainty = (
+                "Mock mode placeholder: actual audio and video were not analyzed. "
+                "Set AI_MODE=aws for real Amazon Transcribe and Amazon Bedrock Nova inference."
+            )
 
         enrichments.append(
             EnrichedInterpretation(
@@ -148,19 +155,29 @@ def to_transcript_response(
                 referenced_object=out_seg.referenced_object,
                 visual_evidence=evidence_list,
                 confidence=out_seg.confidence,
-                uncertainty=out_seg.uncertainty,
+                uncertainty=uncertainty,
             )
         )
 
+    has_mock_output = any(s.is_mock for s in detailed.transcript_segments) or any(
+        o.is_mock for o in detailed.visual_observations
+    )
     is_mock_mode = (
         settings.transcribe_backend == "mock"
         or settings.bedrock_backend == "mock"
+        or has_mock_output
+    )
+
+    transcript_status = (
+        VideoStatus.INCOMPLETE
+        if detailed.output.status == "incomplete"
+        else VideoStatus.COMPLETED
     )
 
     return TranscriptResponse(
         video_id=video_id,
         title=title,
-        status=VideoStatus.COMPLETED,
+        status=transcript_status,
         pipeline_status=detailed.output.status,
         is_placeholder=is_mock_mode,
         language_code=language_code,
@@ -187,14 +204,17 @@ def run_video_ai_analysis(
     video_id: str,
     video_result: VideoProcessingResult,
     language_code: str,
+    audio_uri: str | None = None,
+    frame_sample_interval_seconds: float | None = None,
     stage_callback: Callable[[str], None] | None = None,
 ) -> DetailedPipelineResult:
-    """Run AndaazSePipeline on extracted local audio and OpenCV sampled frames."""
+    """Run AndaazSePipeline on extracted local audio (or reused S3 URI) and OpenCV frames."""
     return pipeline.run_detailed(
         video_id=video_id,
-        audio_path=video_result.metadata.audio_path,
+        audio_path=audio_uri or video_result.metadata.audio_path,
         sampled_frames=to_pipeline_frames(video_result),
         language_code=language_code,
         duration_seconds=video_result.metadata.duration_seconds,
+        frame_sample_interval_seconds=frame_sample_interval_seconds,
         stage_callback=stage_callback,
     )

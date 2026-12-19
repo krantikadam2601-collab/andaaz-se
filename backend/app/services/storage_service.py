@@ -21,8 +21,8 @@ class StorageService(Protocol):
         """Return a local filesystem path to the uploaded video for FFmpeg/OpenCV."""
         ...
 
-    def sync_processed_dir(self, video_id: str, output_dir: Path) -> None:
-        """Optionally persist processed artifacts to remote object storage."""
+    def sync_processed_dir(self, video_id: str, output_dir: Path) -> dict[str, str]:
+        """Optionally persist processed artifacts and return {relative_path: remote_uri}."""
         ...
 
 
@@ -130,8 +130,9 @@ class LocalStorageService:
         _ = video_id
         return Path(storage_path)
 
-    def sync_processed_dir(self, video_id: str, output_dir: Path) -> None:
+    def sync_processed_dir(self, video_id: str, output_dir: Path) -> dict[str, str]:
         _ = (video_id, output_dir)
+        return {}
 
 
 class S3StorageService:
@@ -207,16 +208,20 @@ class S3StorageService:
         client.download_file(bucket, key, str(local_path))
         return local_path
 
-    def sync_processed_dir(self, video_id: str, output_dir: Path) -> None:
-        """Upload extracted audio, sampled frames, and metadata.json to S3."""
+    def sync_processed_dir(self, video_id: str, output_dir: Path) -> dict[str, str]:
+        """Upload extracted audio, sampled frames, and metadata.json to S3 and return URIs."""
         if not output_dir.is_dir():
-            return
+            return {}
         client = self._get_client()
+        uploaded_uris: dict[str, str] = {}
         for file_path in output_dir.rglob("*"):
             if file_path.is_file():
                 rel = file_path.relative_to(output_dir).as_posix()
+                s3_key = f"processed/{video_id}/{rel}"
                 client.upload_file(
                     str(file_path),
                     self._settings.s3_bucket_name,
-                    f"processed/{video_id}/{rel}",
+                    s3_key,
                 )
+                uploaded_uris[rel] = f"s3://{self._settings.s3_bucket_name}/{s3_key}"
+        return uploaded_uris

@@ -11,6 +11,7 @@ class VideoStatus(str, Enum):
     QUEUED = "queued"
     PROCESSING = "processing"
     COMPLETED = "completed"
+    INCOMPLETE = "incomplete"
     FAILED = "failed"
 
 
