@@ -16,8 +16,13 @@ __pycache__/
 # Local uploaded videos & runtime state
 data/
 uploads/
+processed/
 *.mp4
 *.mov
 *.webm
 *.mkv
 *.avi
+*.wav
+
+# Node
+node_modules/

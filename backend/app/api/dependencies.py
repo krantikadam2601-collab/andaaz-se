@@ -1,25 +1,29 @@
 from fastapi import Depends
 
 from app.ai.factory import build_ai_pipeline
-from app.ai.orchestrator import AIAnalysisPipeline
+from app.ai.pipeline import AndaazSePipeline
 from app.core.config import Settings, get_settings
 from app.services.processing_service import ProcessingService
-from app.services.state_service import LocalStateService, StateService
-from app.services.storage_service import LocalStorageService, StorageService
+from app.services.state_service import DynamoStateService, LocalStateService, StateService
+from app.services.storage_service import LocalStorageService, S3StorageService, StorageService
 from app.video.pipeline import LocalVideoProcessor
 
 
 def get_storage_service(
     settings: Settings = Depends(get_settings),
 ) -> StorageService:
-    """Provide configured StorageService (defaults to local filesystem)."""
+    """Provide configured StorageService (local filesystem by default, optional S3)."""
+    if settings.storage_backend == "s3":
+        return S3StorageService(settings)
     return LocalStorageService(settings)
 
 
 def get_state_service(
     settings: Settings = Depends(get_settings),
 ) -> StateService:
-    """Provide configured StateService (defaults to local JSON store)."""
+    """Provide configured StateService (local JSON store by default, optional DynamoDB)."""
+    if settings.repo_backend == "dynamodb":
+        return DynamoStateService(settings)
     return LocalStateService(settings)
 
 
@@ -32,16 +36,23 @@ def get_video_processor(
 
 def get_ai_pipeline(
     settings: Settings = Depends(get_settings),
-) -> AIAnalysisPipeline:
-    """Provide AIAnalysisPipeline configured from environment adapter flags."""
+) -> AndaazSePipeline:
+    """Provide AndaazSePipeline configured from environment adapter flags."""
     return build_ai_pipeline(settings)
 
 
 def get_processing_service(
     settings: Settings = Depends(get_settings),
     state_service: StateService = Depends(get_state_service),
+    storage_service: StorageService = Depends(get_storage_service),
     video_processor: LocalVideoProcessor = Depends(get_video_processor),
-    ai_pipeline: AIAnalysisPipeline = Depends(get_ai_pipeline),
+    ai_pipeline: AndaazSePipeline = Depends(get_ai_pipeline),
 ) -> ProcessingService:
-    """Provide ProcessingService wired with state, video processor, and AI pipeline."""
-    return ProcessingService(state_service, video_processor, ai_pipeline, settings)
+    """Provide ProcessingService wired with state, storage, video processor, and AI pipeline."""
+    return ProcessingService(
+        state_service=state_service,
+        storage_service=storage_service,
+        video_processor=video_processor,
+        settings=settings,
+        ai_pipeline=ai_pipeline,
+    )

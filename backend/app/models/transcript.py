@@ -14,7 +14,7 @@ class FrameAnalysis(BaseModel):
     gestures: list[str] = Field(default_factory=list)
     actions: list[str] = Field(default_factory=list)
     scene_summary: str
-    confidence: float = Field(ge=0.0, le=1.0)
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class SpokenSegment(BaseModel):
@@ -25,7 +25,7 @@ class SpokenSegment(BaseModel):
     end_time: float = Field(ge=0.0)
     text: str
     speaker_label: str | None = None
-    confidence: float = Field(ge=0.0, le=1.0)
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class SpokenTranscript(BaseModel):
@@ -46,8 +46,10 @@ class EnrichedInterpretation(BaseModel):
     original_text: str
     enriched_text: str
     context_added: bool
+    detected_action: str | None = None
+    referenced_object: str | None = None
     visual_evidence: list[VisualEvidence] = Field(default_factory=list)
-    confidence: float = Field(ge=0.0, le=1.0)
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     uncertainty: str | None = None
 
 
@@ -57,6 +59,7 @@ class TranscriptResponse(BaseModel):
     video_id: str
     title: str
     status: VideoStatus
+    pipeline_status: str = "completed"
     is_placeholder: bool = True
     language_code: str
     generated_at: datetime

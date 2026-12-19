@@ -50,7 +50,10 @@ class Settings(BaseSettings):
     ffmpeg_path: str | None = None
 
     # AI pipeline settings
+    interpretation_provider: Literal["rule_based", "aws", "bedrock"] | None = None
     frame_alignment_window_seconds: float = 2.0
+    alignment_overlap_buffer_seconds: float = 0.5
+    alignment_min_relevance_score: float = 0.40
     max_frames_for_bedrock: int = 8
     transcribe_poll_interval_seconds: float = 2.0
     transcribe_timeout_seconds: float = 120.0
@@ -58,6 +61,7 @@ class Settings(BaseSettings):
     # Optional AWS config (unused when local/mock adapters are active)
     aws_region: str = "us-east-1"
     s3_bucket_name: str = ""
+    s3_input_prefix: str = "andaaz-se/audio"
     dynamodb_table_name: str = ""
     bedrock_model_id: str = "anthropic.claude-3-5-sonnet-20241022-v2:0"
 

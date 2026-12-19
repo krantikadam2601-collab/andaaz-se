@@ -18,7 +18,7 @@ backend/
 │   │   ├── health.py
 │   │   ├── videos.py
 │   │   └── router.py
-│   ├── services/                # Storage, state & processing orchestration
+│   ├── services/                # Local & optional S3/DynamoDB storage, state & orchestration
 │   │   ├── storage_service.py
 │   │   ├── state_service.py
 │   │   └── processing_service.py
@@ -27,19 +27,22 @@ backend/
 │   │   ├── frame_sampler.py
 │   │   ├── pipeline.py
 │   │   └── exceptions.py
-│   └── ai/                      # Mock & optional AWS Transcribe/Bedrock adapters
-│       ├── transcribe.py
-│       ├── bedrock.py
-│       ├── aligner.py
-│       ├── orchestrator.py
+│   └── ai/                      # Reconciled AI pipeline (Transcribe, Vision, Alignment, Interpretation)
+│       ├── configuration.py
+│       ├── schemas.py
+│       ├── transcription_adapter.py
+│       ├── vision_adapter.py
+│       ├── alignment.py
+│       ├── interpretation.py
+│       ├── pipeline.py
 │       ├── factory.py
-│       ├── interfaces.py
 │       └── exceptions.py
 ├── tests/
 │   ├── conftest.py
 │   ├── test_endpoints.py
 │   ├── test_video_processing.py
-│   └── test_ai_pipeline.py
+│   ├── test_ai_pipeline.py
+│   └── test_storage_adapters.py
 ├── .env.example
 ├── .gitignore
 ├── pyproject.toml
@@ -50,7 +53,7 @@ backend/
 
 - `GET /health` — Service health and active adapter modes (`local`/`mock` vs AWS)
 - `POST /upload` — Multipart video upload with extension, MIME type, and size validation
-- `POST /process/{video_id}` — Extracts WAV audio (FFmpeg) and sampled frames (OpenCV) into `data/processed/{video_id}/`, runs speech transcription + multimodal frame reasoning (mock by default, or optional Amazon Transcribe & Bedrock), and stores results
+- `POST /process/{video_id}` — Schedules background (or optional `?background=false` synchronous) FFmpeg audio extraction, OpenCV frame sampling into `data/processed/{video_id}/`, speech transcription, visual analysis, temporal/semantic alignment, and context-enriched interpretation
 - `GET /status/{video_id}` — Returns current job status, extracted video metadata, sampled frame info, and errors
 - `GET /transcript/{video_id}` — Returns verbatim `spoken_transcript` and separate `enriched_interpretations`
 

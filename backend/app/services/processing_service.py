@@ -1,12 +1,17 @@
+import logging
 from pathlib import Path
 
-from fastapi import HTTPException, status
+from fastapi import BackgroundTasks, HTTPException, status
 
-from app.ai.exceptions import AIConfigurationError, AIPipelineError
-from app.ai.orchestrator import AIAnalysisPipeline
+from app.ai.exceptions import ConfigurationError, PipelineError
+from app.ai.factory import (
+    build_ai_pipeline,
+    run_video_ai_analysis,
+    to_transcript_response,
+)
+from app.ai.pipeline import AndaazSePipeline
 from app.core.config import Settings
 from app.models.common import (
-    AdapterStatus,
     SampledFrame,
     VideoMetadata,
     VideoStatus,
@@ -14,32 +19,44 @@ from app.models.common import (
 from app.models.transcript import TranscriptResponse
 from app.models.video import ProcessResponse, StatusResponse
 from app.services.state_service import StateService, utc_now
+from app.services.storage_service import StorageService
 from app.video.exceptions import FFmpegNotFoundError, VideoProcessingError
 from app.video.pipeline import LocalVideoProcessor
 
+logger = logging.getLogger(__name__)
+
 
 class ProcessingService:
-    """Coordinates local video processing, speech transcription, and vision reasoning."""
+    """Coordinates background video processing, AI transcription/vision, and status tracking."""
 
     def __init__(
         self,
         state_service: StateService,
+        storage_service: StorageService,
         video_processor: LocalVideoProcessor,
-        ai_pipeline: AIAnalysisPipeline,
         settings: Settings,
+        ai_pipeline: AndaazSePipeline | None = None,
     ) -> None:
         self._state = state_service
+        self._storage = storage_service
         self._video_processor = video_processor
-        self._ai_pipeline = ai_pipeline
         self._settings = settings
+        self._ai_pipeline = ai_pipeline
 
-    def process_video(
+    def _is_mock_mode(self) -> bool:
+        return (
+            self._settings.transcribe_backend == "mock"
+            or self._settings.bedrock_backend == "mock"
+        )
+
+    def enqueue_processing(
         self,
         video_id: str,
+        background_tasks: BackgroundTasks,
         *,
         interval_seconds: float | None = None,
     ) -> ProcessResponse:
-        """Run FFmpeg/OpenCV extraction followed by Transcribe + Bedrock vision reasoning."""
+        """Validate source video and schedule processing in a FastAPI background task."""
         record = self._state.get_record(video_id)
         if record is None:
             raise HTTPException(
@@ -47,9 +64,27 @@ class ProcessingService:
                 detail=f"Video '{video_id}' not found.",
             )
 
-        storage_path = Path(str(record["storage_path"]))
-        if not storage_path.is_file():
-            error_msg = f"Uploaded video file missing at '{storage_path}'."
+        try:
+            local_path = self._storage.ensure_local_video(
+                video_id, str(record["storage_path"])
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            error_msg = f"Unable to access source video: {exc}"
+            self._state.update_status(
+                video_id,
+                status=VideoStatus.FAILED,
+                progress_stage="source_file_missing",
+                error=error_msg,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=error_msg,
+            ) from exc
+
+        if not local_path.is_file():
+            error_msg = f"Uploaded video file missing at '{local_path}'."
             self._state.update_status(
                 video_id,
                 status=VideoStatus.FAILED,
@@ -59,6 +94,115 @@ class ProcessingService:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=error_msg,
+            )
+
+        updated = self._state.update_status(
+            video_id,
+            status=VideoStatus.QUEUED,
+            progress_stage="queued",
+            error=None,
+            is_placeholder=self._is_mock_mode(),
+        )
+
+        background_tasks.add_task(
+            self.run_processing_job,
+            video_id,
+            interval_seconds=interval_seconds,
+            raise_on_error=False,
+        )
+
+        return ProcessResponse(
+            video_id=video_id,
+            status=VideoStatus(updated["status"]),
+            progress_stage=updated["progress_stage"],
+            is_placeholder=self._is_mock_mode(),
+            message="Video processing queued in background. Poll GET /status/{video_id} for updates.",
+            updated_at=updated["updated_at"],
+        )
+
+    def process_video(
+        self,
+        video_id: str,
+        *,
+        interval_seconds: float | None = None,
+    ) -> ProcessResponse:
+        """Run video processing and AI pipeline synchronously."""
+        return self.run_processing_job(
+            video_id,
+            interval_seconds=interval_seconds,
+            raise_on_error=True,
+        )
+
+    def run_processing_job(
+        self,
+        video_id: str,
+        *,
+        interval_seconds: float | None = None,
+        raise_on_error: bool = False,
+    ) -> ProcessResponse:
+        """Execute FFmpeg/OpenCV extraction + multimodal AI pipeline for a video."""
+        record = self._state.get_record(video_id)
+        if record is None:
+            if raise_on_error:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Video '{video_id}' not found.",
+                )
+            return ProcessResponse(
+                video_id=video_id,
+                status=VideoStatus.FAILED,
+                progress_stage="record_missing",
+                is_placeholder=self._is_mock_mode(),
+                message=f"Video '{video_id}' not found.",
+                updated_at=utc_now(),
+            )
+
+        try:
+            storage_path = self._storage.ensure_local_video(
+                video_id, str(record["storage_path"])
+            )
+        except Exception as exc:
+            error_msg = f"Failed to retrieve source video: {exc}"
+            updated = self._state.update_status(
+                video_id,
+                status=VideoStatus.FAILED,
+                progress_stage="source_file_missing",
+                error=error_msg,
+            )
+            if raise_on_error:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=error_msg,
+                ) from exc
+            return ProcessResponse(
+                video_id=video_id,
+                status=VideoStatus.FAILED,
+                progress_stage=updated["progress_stage"],
+                is_placeholder=self._is_mock_mode(),
+                message=error_msg,
+                updated_at=updated["updated_at"],
+            )
+
+        if not storage_path.is_file():
+            error_msg = f"Uploaded video file missing at '{storage_path}'."
+            updated = self._state.update_status(
+                video_id,
+                status=VideoStatus.FAILED,
+                progress_stage="source_file_missing",
+                error=error_msg,
+            )
+            if raise_on_error:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=error_msg,
+                )
+            return ProcessResponse(
+                video_id=video_id,
+                status=VideoStatus.FAILED,
+                progress_stage=updated["progress_stage"],
+                is_placeholder=self._is_mock_mode(),
+                message=error_msg,
+                updated_at=updated["updated_at"],
             )
 
         self._state.update_status(
@@ -74,6 +218,9 @@ class ProcessingService:
                 video_path=storage_path,
                 interval_seconds=interval_seconds,
             )
+            self._storage.sync_processed_dir(
+                video_id, Path(processing_result.output_dir)
+            )
         except FFmpegNotFoundError as exc:
             self._state.update_status(
                 video_id,
@@ -81,10 +228,13 @@ class ProcessingService:
                 progress_stage="video_processing_failed",
                 error=str(exc),
             )
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=str(exc),
-            ) from exc
+            if raise_on_error:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=str(exc),
+                ) from exc
+            logger.exception("FFmpeg missing during processing for %s", video_id)
+            return self._failed_process_response(video_id, "video_processing_failed", str(exc))
         except (VideoProcessingError, ValueError) as exc:
             self._state.update_status(
                 video_id,
@@ -92,14 +242,17 @@ class ProcessingService:
                 progress_stage="video_processing_failed",
                 error=str(exc),
             )
-            raise HTTPException(
-                status_code=getattr(
-                    status,
-                    "HTTP_422_UNPROCESSABLE_CONTENT",
-                    422,
-                ),
-                detail=str(exc),
-            ) from exc
+            if raise_on_error:
+                raise HTTPException(
+                    status_code=getattr(
+                        status,
+                        "HTTP_422_UNPROCESSABLE_CONTENT",
+                        422,
+                    ),
+                    detail=str(exc),
+                ) from exc
+            logger.warning("Video processing failed for %s: %s", video_id, exc)
+            return self._failed_process_response(video_id, "video_processing_failed", str(exc))
         except Exception as exc:
             error_msg = f"Unexpected video processing error: {exc}"
             self._state.update_status(
@@ -108,63 +261,63 @@ class ProcessingService:
                 progress_stage="video_processing_failed",
                 error=error_msg,
             )
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=error_msg,
-            ) from exc
+            if raise_on_error:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=error_msg,
+                ) from exc
+            logger.exception("Unexpected video processing error for %s", video_id)
+            return self._failed_process_response(video_id, "video_processing_failed", error_msg)
 
         self._state.save_processing_result(video_id, processing_result)
 
-        audio_path = (
-            Path(processing_result.metadata.audio_path)
-            if processing_result.metadata.audio_path
-            else None
-        )
+        def _on_stage(stage: str) -> None:
+            self._state.update_status(
+                video_id,
+                status=VideoStatus.PROCESSING,
+                progress_stage=stage,
+            )
 
         try:
-            self._state.update_status(
-                video_id,
-                status=VideoStatus.PROCESSING,
-                progress_stage="transcribing_audio",
-            )
-            spoken_transcript = self._ai_pipeline.transcribe(
-                audio_path,
-                video_id=video_id,
+            pipeline = self._ai_pipeline or build_ai_pipeline(
+                self._settings,
                 language_code=str(record["language_code"]),
-                duration_seconds=processing_result.metadata.duration_seconds,
             )
-
-            self._state.update_status(
-                video_id,
-                status=VideoStatus.PROCESSING,
-                progress_stage="analyzing_frames_and_reasoning",
+            detailed = run_video_ai_analysis(
+                pipeline=pipeline,
+                video_id=video_id,
+                video_result=processing_result,
+                language_code=str(record["language_code"]),
+                stage_callback=_on_stage,
             )
-            ai_result = self._ai_pipeline.reason(
-                spoken_transcript=spoken_transcript,
-                frames=processing_result.frames,
-            )
-        except AIConfigurationError as exc:
+        except ConfigurationError as exc:
             self._state.update_status(
                 video_id,
                 status=VideoStatus.FAILED,
                 progress_stage="ai_configuration_error",
                 error=str(exc),
             )
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=str(exc),
-            ) from exc
-        except AIPipelineError as exc:
+            if raise_on_error:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=str(exc),
+                ) from exc
+            logger.warning("AI configuration error for %s: %s", video_id, exc)
+            return self._failed_process_response(video_id, "ai_configuration_error", str(exc))
+        except PipelineError as exc:
             self._state.update_status(
                 video_id,
                 status=VideoStatus.FAILED,
                 progress_stage="ai_pipeline_failed",
                 error=str(exc),
             )
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=str(exc),
-            ) from exc
+            if raise_on_error:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=str(exc),
+                ) from exc
+            logger.warning("AI pipeline error for %s: %s", video_id, exc)
+            return self._failed_process_response(video_id, "ai_pipeline_failed", str(exc))
         except Exception as exc:
             error_msg = f"Unexpected AI pipeline error: {exc}"
             self._state.update_status(
@@ -173,52 +326,81 @@ class ProcessingService:
                 progress_stage="ai_pipeline_failed",
                 error=error_msg,
             )
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=error_msg,
-            ) from exc
+            if raise_on_error:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=error_msg,
+                ) from exc
+            logger.exception("Unexpected AI error for %s", video_id)
+            return self._failed_process_response(video_id, "ai_pipeline_failed", error_msg)
 
-        transcript = TranscriptResponse(
+        if detailed.output.status == "failed":
+            error_msg = "Speech transcription produced no usable segments."
+            self._state.update_status(
+                video_id,
+                status=VideoStatus.FAILED,
+                progress_stage="ai_pipeline_failed",
+                error=error_msg,
+            )
+            if raise_on_error:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=error_msg,
+                )
+            return self._failed_process_response(video_id, "ai_pipeline_failed", error_msg)
+
+        transcript = to_transcript_response(
             video_id=record["video_id"],
             title=record["title"],
-            status=VideoStatus.COMPLETED,
-            is_placeholder=ai_result.is_placeholder,
             language_code=record["language_code"],
             generated_at=utc_now(),
-            adapters=AdapterStatus(
-                storage=self._settings.storage_backend,
-                repository=self._settings.repo_backend,
-                transcribe=self._settings.transcribe_backend,
-                bedrock=self._settings.bedrock_backend,
-            ),
-            frame_analyses=ai_result.frame_analyses,
-            spoken_transcript=ai_result.spoken_transcript,
-            enriched_interpretations=ai_result.enriched_interpretations,
+            settings=self._settings,
+            detailed=detailed,
         )
         self._state.save_transcript(video_id, transcript)
 
+        final_stage = (
+            "completed_with_incomplete_vision"
+            if detailed.output.status == "incomplete"
+            else "completed"
+        )
         updated = self._state.update_status(
             video_id,
             status=VideoStatus.COMPLETED,
-            progress_stage="completed",
-            is_placeholder=ai_result.is_placeholder,
+            progress_stage=final_stage,
+            is_placeholder=self._is_mock_mode(),
         )
 
         adapter_note = (
-            "mock Transcribe + Bedrock vision adapters"
-            if ai_result.is_placeholder
+            "mock Transcribe + Vision adapters"
+            if self._is_mock_mode()
             else "Amazon Transcribe + Amazon Bedrock adapters"
         )
         return ProcessResponse(
             video_id=video_id,
             status=VideoStatus(updated["status"]),
             progress_stage=updated["progress_stage"],
-            is_placeholder=ai_result.is_placeholder,
+            is_placeholder=self._is_mock_mode(),
             message=f"Video processing and multimodal analysis completed using {adapter_note}.",
             output_dir=processing_result.output_dir,
             metadata=processing_result.metadata,
             frame_count_sampled=len(processing_result.frames),
             updated_at=updated["updated_at"],
+        )
+
+    def _failed_process_response(
+        self,
+        video_id: str,
+        stage: str,
+        message: str,
+    ) -> ProcessResponse:
+        return ProcessResponse(
+            video_id=video_id,
+            status=VideoStatus.FAILED,
+            progress_stage=stage,
+            is_placeholder=self._is_mock_mode(),
+            message=message,
+            updated_at=utc_now(),
         )
 
     def get_status(self, video_id: str) -> StatusResponse:

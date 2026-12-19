@@ -221,3 +221,18 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Node / Frontend dependencies (never commit node_modules)
+node_modules/
+
+# Local uploaded/generated media and runtime data
+backend/data/
+data/
+uploads/
+processed/
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.avi
+*.wav

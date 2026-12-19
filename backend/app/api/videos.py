@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Query, UploadFile, status
 
 from app.api.dependencies import (
     get_processing_service,
@@ -28,7 +28,7 @@ async def upload_video(
     storage_service: StorageService = Depends(get_storage_service),
     state_service: StateService = Depends(get_state_service),
 ) -> UploadResponse:
-    """Validate and store a video locally without requiring AWS credentials."""
+    """Validate and store a video locally (or in S3 when STORAGE_BACKEND=s3)."""
     stored = await storage_service.save_upload(file)
     resolved_title = (title or "").strip() or Path(str(stored["filename"])).stem
 
@@ -61,15 +61,26 @@ async def upload_video(
 )
 def process_video(
     video_id: str,
+    background_tasks: BackgroundTasks,
     interval_seconds: float | None = Query(
         default=None,
         gt=0.0,
         le=60.0,
         description="Optional frame sampling interval in seconds.",
     ),
+    background: bool = Query(
+        default=True,
+        description="Run processing in the background (default) or synchronously.",
+    ),
     processing_service: ProcessingService = Depends(get_processing_service),
 ) -> ProcessResponse:
-    """Run local video processing (FFmpeg + OpenCV) and generate placeholder transcript."""
+    """Trigger local video processing and multimodal AI pipeline for an uploaded video."""
+    if background:
+        return processing_service.enqueue_processing(
+            video_id,
+            background_tasks,
+            interval_seconds=interval_seconds,
+        )
     return processing_service.process_video(
         video_id,
         interval_seconds=interval_seconds,
