@@ -61,21 +61,31 @@ export async function uploadVideo(
   const formData = new FormData();
   formData.append('file', file);
   onProgress(20);
-  const response = await fetch(`${API_BASE_URL}/videos/upload`, {
+  const response = await fetch(`${API_BASE_URL}/upload`, {
     method: 'POST',
     body: formData,
     signal,
   });
   if (!response.ok) {
-    throw new Error(`Upload failed (${response.status}). Confirm endpoint path with backend team.`);
+    throw new Error(`Upload failed (${response.status}).`);
+  }
+  const data = (await response.json()) as { video_id: string };
+  onProgress(60);
+
+  // Run FFmpeg + AI processing (synchronous on the backend)
+  const proc = await fetch(`${API_BASE_URL}/process/${data.video_id}`, {
+    method: 'POST',
+    signal,
+  });
+  if (!proc.ok) {
+    throw new Error(`Processing failed (${proc.status}).`);
   }
   onProgress(100);
-  const data = (await response.json()) as { video_id?: string };
   return {
-    video_id: data.video_id ?? `video_${Date.now()}`,
+    video_id: data.video_id,
     filename: file.name,
     size: file.size,
     source: 'backend',
-    notice: 'Video uploaded to configured backend.',
+    notice: 'Video uploaded and processed by the backend.',
   };
 }
