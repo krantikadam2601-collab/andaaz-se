@@ -1,0 +1,123 @@
+/* Andaaz Se — Subtle Editorial Animations */
+
+@keyframes paperEnter {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes gentleFloat {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-6px);
+  }
+}
+
+@keyframes subtleTilt {
+  0%,
+  100% {
+    transform: rotate(-2.5deg) translateY(0);
+  }
+  50% {
+    transform: rotate(-1.5deg) translateY(-4px);
+  }
+}
+
+@keyframes drawLine {
+  from {
+    stroke-dashoffset: 360;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes pulseDot {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.22);
+    opacity: 0.72;
+  }
+}
+
+@keyframes pageReveal {
+  from {
+    opacity: 0;
+    transform: perspective(1200px) rotateY(-12deg) translateX(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: perspective(1200px) rotateY(0deg) translateX(0);
+  }
+}
+
+@keyframes spinSlow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes shimmerPaper {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.animate-enter {
+  animation: paperEnter 520ms var(--ease-editorial) both;
+}
+
+.animate-enter-delay-1 {
+  animation: paperEnter 560ms var(--ease-editorial) 90ms both;
+}
+
+.animate-enter-delay-2 {
+  animation: paperEnter 600ms var(--ease-editorial) 180ms both;
+}
+
+.animate-float {
+  animation: gentleFloat 6s ease-in-out infinite;
+}
+
+.animate-book-idle {
+  animation: subtleTilt 5.5s ease-in-out infinite;
+}
+
+.animate-draw {
+  stroke-dasharray: 360;
+  animation: drawLine 1.4s var(--ease-editorial) both;
+}
+
+.animate-page-turn {
+  transform-origin: left center;
+  animation: pageReveal 420ms var(--ease-editorial) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -221,3 +221,21 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Frontend (Node / Vite)
+node_modules/
+.env.local
+.env.*.local
+*.local
+
+# Local uploaded/generated media and runtime data
+backend/data/
+data/
+uploads/
+processed/
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.avi
+*.wav

@@ -1,0 +1,28 @@
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Local uploaded videos & runtime state
+data/
+uploads/
+processed/
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.avi
+*.wav
+
+# Node
+node_modules/
