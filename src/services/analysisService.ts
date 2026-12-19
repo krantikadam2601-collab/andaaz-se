@@ -26,7 +26,29 @@ export async function fetchAnalysis(videoId?: string): Promise<AnalysisBundle> {
   }
 
   // Real backend adapter — path to be finalised with backend teammate.
-  const result = await apiRequest<AnalysisResult>(`/videos/${encodeURIComponent(videoId)}/results`);
+  const raw = await apiRequest<any>(`/transcript/${encodeURIComponent(videoId)}`);
+  const result: AnalysisResult = {
+    video_id: raw.video_id,
+    title: raw.title,
+    status:
+      raw.status === 'completed' ? 'completed' : raw.status === 'failed' ? 'failed' : 'processing',
+    segments: raw.enriched_interpretations.map((i: any) => {
+      const ev = i.visual_evidence?.[0];
+      const action = i.visual_evidence?.find((e: any) => e.category === 'action');
+      const obj = i.visual_evidence?.find((e: any) => e.category === 'object');
+      return {
+        timestamp_start: i.start_time,
+        timestamp_end: i.end_time,
+        original_speech: i.original_text,
+        detected_action: action?.observation ?? null,
+        referenced_object: obj?.observation ?? null,
+        enriched_interpretation: i.context_added ? i.enriched_text : null,
+        visual_evidence: ev ? { timestamp: ev.timestamp, frame_reference: ev.frame_id } : null,
+        confidence: i.confidence,
+        uncertainty: i.uncertainty,
+      };
+    }),
+  };
   const visualEvents: VisualEventItem[] = result.segments
     .map((segment, index): VisualEventItem | null => {
       if (!segment.visual_evidence) return null;
