@@ -228,3 +228,14 @@ node_modules/
 .env.*.local
 *.local
 
+# Local uploaded/generated media and runtime data
+backend/data/
+data/
+uploads/
+processed/
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.avi
+*.wav
