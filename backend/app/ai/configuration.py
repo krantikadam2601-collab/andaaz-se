@@ -96,6 +96,7 @@ class PipelineConfig:
 
     # Optional AWS settings (aligned with backend env naming)
     aws_region: str = "us-east-1"
+    bedrock_region: str | None = None
     s3_bucket_name: str | None = None
     s3_input_prefix: str = "andaaz-se/audio"
     bedrock_model_id: str | None = DEFAULT_BEDROCK_MODEL_ID
@@ -141,6 +142,8 @@ class PipelineConfig:
             raise ConfigurationError(
                 "BEDROCK_MODEL_ID must be non-empty when AWS Bedrock vision or interpretation is enabled."
             )
+        resolved_bedrock_region = (self.bedrock_region or "").strip() or self.aws_region
+        object.__setattr__(self, "bedrock_region", resolved_bedrock_region)
 
     @property
     def uses_aws(self) -> bool:
@@ -180,6 +183,7 @@ class PipelineConfig:
             alignment_max_gap_seconds=settings.frame_alignment_window_seconds,
             alignment_min_relevance_score=settings.alignment_min_relevance_score,
             aws_region=settings.aws_region,
+            bedrock_region=settings.bedrock_region.strip() or settings.aws_region,
             s3_bucket_name=settings.s3_bucket_name.strip() or None,
             s3_input_prefix=settings.s3_input_prefix,
             bedrock_model_id=settings.bedrock_model_id.strip() or None,
@@ -216,6 +220,9 @@ class PipelineConfig:
             model_id = os.environ["BEDROCK_MODEL_ID"].strip() or None
         else:
             model_id = DEFAULT_BEDROCK_MODEL_ID
+
+        aws_region = os.getenv("AWS_REGION", "us-east-1").strip() or "us-east-1"
+        bedrock_region = os.getenv("BEDROCK_REGION", "").strip() or aws_region
 
         return cls(
             transcribe_provider=transcribe_raw,
@@ -255,7 +262,8 @@ class PipelineConfig:
             alignment_min_relevance_score=_parse_float(
                 "ALIGNMENT_MIN_RELEVANCE_SCORE", 0.40
             ),
-            aws_region=os.getenv("AWS_REGION", "us-east-1").strip() or "us-east-1",
+            aws_region=aws_region,
+            bedrock_region=bedrock_region,
             s3_bucket_name=bucket,
             s3_input_prefix=os.getenv("S3_INPUT_PREFIX", "andaaz-se/audio").strip()
             or "andaaz-se/audio",

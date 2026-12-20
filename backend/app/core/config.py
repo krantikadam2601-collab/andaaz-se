@@ -70,6 +70,7 @@ class Settings(BaseSettings):
 
     # AWS configuration (required when ai_mode="aws" or individual AWS backends are enabled)
     aws_region: str = "us-east-1"
+    bedrock_region: str = ""
     s3_bucket_name: str = ""
     s3_input_prefix: str = "andaaz-se/audio"
     dynamodb_table_name: str = ""
@@ -86,6 +87,8 @@ class Settings(BaseSettings):
             self.transcribe_backend = "mock"
             self.bedrock_backend = "mock"
             self.interpretation_provider = "rule_based"
+        if not self.bedrock_region.strip():
+            self.bedrock_region = self.aws_region
         return self
 
     @property

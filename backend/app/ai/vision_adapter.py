@@ -238,7 +238,7 @@ class BedrockVisionAdapter:
                 "Install it with `pip install boto3` or use AI_MODE=mock."
             ) from exc
         try:
-            return boto3.client("bedrock-runtime", region_name=self._config.aws_region)
+            return boto3.client("bedrock-runtime", region_name=self._config.bedrock_region)
         except Exception as exc:
             raise classify_aws_exception(
                 exc,
