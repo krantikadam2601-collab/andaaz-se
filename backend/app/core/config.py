@@ -36,7 +36,7 @@ class Settings(BaseSettings):
     # Granular adapter toggles (derived from ai_mode when ai_mode is set)
     storage_backend: Literal["local", "s3"] = "local"
     repo_backend: Literal["local", "dynamodb"] = "local"
-    transcribe_backend: Literal["mock", "aws"] = "mock"
+    transcribe_backend: Literal["mock", "aws", "faster_whisper"] = "mock"
     bedrock_backend: Literal["mock", "aws"] = "mock"
 
     # Local storage & upload validation
@@ -54,6 +54,12 @@ class Settings(BaseSettings):
 
     # AI pipeline settings
     transcribe_language_code: str = "en-US"
+    # Local faster-whisper settings (CPU + int8 defaults; explicit opt-in model download)
+    whisper_model_size: str = "base"
+    whisper_device: str = "cpu"
+    whisper_compute_type: str = "int8"
+    whisper_allow_download: bool = False
+    whisper_download_root: str = ""
     interpretation_provider: Literal["rule_based", "aws", "bedrock"] | None = None
     frame_alignment_window_seconds: float = 2.0
     alignment_overlap_buffer_seconds: float = 0.5
@@ -64,6 +70,7 @@ class Settings(BaseSettings):
 
     # AWS configuration (required when ai_mode="aws" or individual AWS backends are enabled)
     aws_region: str = "us-east-1"
+    bedrock_region: str = ""
     s3_bucket_name: str = ""
     s3_input_prefix: str = "andaaz-se/audio"
     dynamodb_table_name: str = ""
@@ -80,6 +87,8 @@ class Settings(BaseSettings):
             self.transcribe_backend = "mock"
             self.bedrock_backend = "mock"
             self.interpretation_provider = "rule_based"
+        if not self.bedrock_region.strip():
+            self.bedrock_region = self.aws_region
         return self
 
     @property

@@ -274,7 +274,7 @@ class BedrockInterpreter:
                 "Install it with `pip install boto3` or use rule_based mode."
             ) from exc
         try:
-            return boto3.client("bedrock-runtime", region_name=self._config.aws_region)
+            return boto3.client("bedrock-runtime", region_name=self._config.bedrock_region)
         except Exception as exc:
             raise classify_aws_exception(
                 exc,

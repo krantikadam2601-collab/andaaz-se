@@ -8,3 +8,5 @@ opencv-python-headless>=4.10.0
 imageio-ffmpeg>=0.5.1
 httpx>=0.27.0
 pytest>=8.3.0
+# Optional local CPU transcription (install only when enabling TRANSCRIBE_BACKEND=faster_whisper)
+# faster-whisper>=1.1.0

@@ -426,8 +426,166 @@ class AmazonTranscribeAdapter:
         return segments
 
 
+_WHISPER_SIZE_HINTS: dict[str, str] = {
+    "tiny": "~75 MB",
+    "tiny.en": "~75 MB",
+    "base": "~145 MB",
+    "base.en": "~145 MB",
+    "small": "~480 MB",
+    "small.en": "~480 MB",
+    "medium": "~1.5 GB",
+    "medium.en": "~1.5 GB",
+}
+
+
+def _normalize_whisper_language(language_code: str | None) -> str | None:
+    """Map BCP-47 language codes to Whisper ISO-639-1 codes, or None for auto-detect."""
+    if language_code is None:
+        return None
+    cleaned = language_code.strip().lower()
+    if not cleaned or cleaned == "auto":
+        return None
+    return cleaned.replace("_", "-").split("-", 1)[0] or None
+
+
+class FasterWhisperTranscriptionAdapter:
+    """Local CPU transcription adapter powered by faster-whisper.
+
+    Uses the WAV audio already extracted by FFmpeg, preserves verbatim text
+    with start/end timestamps, supports automatic language detection, and keeps
+    model downloads explicit (local_files_only=True by default).
+    """
+
+    provider_name = "faster_whisper"
+
+    def __init__(
+        self,
+        config: PipelineConfig,
+        *,
+        model: Any = None,
+    ) -> None:
+        self._config = config
+        self._model = model
+        self.last_detected_language: str | None = None
+        self.last_language_probability: float | None = None
+
+    @staticmethod
+    def _import_whisper_model() -> Any:
+        try:
+            from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ConfigurationError(
+                "faster-whisper is required when TRANSCRIBE_BACKEND=faster_whisper. "
+                "Install it with `pip install faster-whisper` or use TRANSCRIBE_BACKEND=mock."
+            ) from exc
+        return WhisperModel
+
+    def _get_model(self) -> Any:
+        if self._model is not None:
+            return self._model
+
+        whisper_model_cls = self._import_whisper_model()
+        size = self._config.whisper_model_size
+        kwargs: dict[str, Any] = {
+            "device": self._config.whisper_device,
+            "compute_type": self._config.whisper_compute_type,
+            "local_files_only": not self._config.whisper_allow_download,
+        }
+        if self._config.whisper_download_root:
+            kwargs["download_root"] = self._config.whisper_download_root
+
+        try:
+            self._model = whisper_model_cls(size, **kwargs)
+        except Exception as exc:
+            if not self._config.whisper_allow_download:
+                size_hint = _WHISPER_SIZE_HINTS.get(size, "varies by model size")
+                raise ConfigurationError(
+                    f"faster-whisper model '{size}' ({size_hint}) is not cached locally and "
+                    "automatic downloads are disabled (WHISPER_ALLOW_DOWNLOAD=false). "
+                    f"Download the model explicitly or set WHISPER_ALLOW_DOWNLOAD=true. Details: {exc}"
+                ) from exc
+            raise TranscriptionError(
+                f"Failed to load faster-whisper model '{size}' "
+                f"(device={self._config.whisper_device}, compute_type={self._config.whisper_compute_type}): {exc}"
+            ) from exc
+
+        return self._model
+
+    def transcribe(
+        self,
+        audio_path: str | Path | None,
+        *,
+        video_id: str,
+        language_code: str | None = None,
+        duration_seconds: float | None = None,
+    ) -> list[TranscriptSegment]:
+        _ = (video_id, duration_seconds)
+        if audio_path is None:
+            raise TranscriptionError(
+                "No audio stream was extracted from this video; faster-whisper requires an audio file."
+            )
+
+        audio_str = str(audio_path)
+        if audio_str.startswith("s3://"):
+            raise TranscriptionError(
+                "faster-whisper requires a local audio file path, not an S3 URI."
+            )
+
+        local_path = Path(audio_str)
+        if not local_path.exists() or not local_path.is_file():
+            raise TranscriptionError(f"Audio file not found: {local_path}")
+        if local_path.stat().st_size == 0:
+            raise TranscriptionError(f"Audio file is empty: {local_path}")
+
+        model = self._get_model()
+        whisper_lang = _normalize_whisper_language(language_code)
+
+        try:
+            raw_segments, info = model.transcribe(
+                str(local_path),
+                language=whisper_lang,
+                beam_size=5,
+                vad_filter=True,
+            )
+            materialized = list(raw_segments)
+        except Exception as exc:
+            raise TranscriptionError(f"faster-whisper transcription failed: {exc}") from exc
+
+        detected_lang = getattr(info, "language", None)
+        lang_prob = getattr(info, "language_probability", None)
+        self.last_detected_language = str(detected_lang) if detected_lang else None
+        self.last_language_probability = (
+            float(lang_prob) if isinstance(lang_prob, (int, float)) else None
+        )
+
+        segments: list[TranscriptSegment] = []
+        for raw in materialized:
+            text = str(getattr(raw, "text", "") or "").strip()
+            if not text:
+                continue
+            start_val = max(0.0, round(float(getattr(raw, "start", 0.0)), 3))
+            end_val = max(start_val, round(float(getattr(raw, "end", start_val)), 3))
+            seg = TranscriptSegment(
+                timestamp_start=start_val,
+                timestamp_end=end_val,
+                text=text,
+                # Do not convert Whisper avg_logprob into a fake calibrated probability.
+                confidence=None,
+                speaker_label=None,
+                is_mock=False,
+            )
+            seg.validate()
+            segments.append(seg)
+
+        if not segments:
+            raise TranscriptionError("faster-whisper produced no spoken segments.")
+        return segments
+
+
 def create_transcription_adapter(config: PipelineConfig) -> TranscriptionAdapter:
     """Instantiate the configured transcription adapter."""
     if config.transcribe_provider == "mock":
         return MockTranscriptionAdapter()
+    if config.transcribe_provider == "faster_whisper":
+        return FasterWhisperTranscriptionAdapter(config)
     return AmazonTranscribeAdapter(config)
