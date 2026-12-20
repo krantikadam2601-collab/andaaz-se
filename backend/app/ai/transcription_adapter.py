@@ -545,7 +545,7 @@ class FasterWhisperTranscriptionAdapter:
                 str(local_path),
                 language=whisper_lang,
                 beam_size=5,
-                vad_filter=True,
+                vad_filter=False,
             )
             materialized = list(raw_segments)
         except Exception as exc:
