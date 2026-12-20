@@ -12,9 +12,23 @@ if TYPE_CHECKING:
     from app.core.config import Settings
 
 _VALID_AI_MODES = {"mock", "aws"}
-_VALID_TRANSCRIBE_PROVIDERS = {"mock", "aws", "amazon_transcribe"}
+_VALID_TRANSCRIBE_PROVIDERS = {"mock", "aws", "amazon_transcribe", "faster_whisper"}
 _VALID_VISION_PROVIDERS = {"mock", "aws", "bedrock"}
 _VALID_INTERPRETATION_PROVIDERS = {"rule_based", "aws", "bedrock"}
+_VALID_WHISPER_MODEL_SIZES = {
+    "tiny",
+    "tiny.en",
+    "base",
+    "base.en",
+    "small",
+    "small.en",
+    "medium",
+    "medium.en",
+}
+
+DEFAULT_WHISPER_MODEL_SIZE = "base"
+DEFAULT_WHISPER_DEVICE = "cpu"
+DEFAULT_WHISPER_COMPUTE_TYPE = "int8"
 
 DEFAULT_BEDROCK_MODEL_ID = "amazon.nova-lite-v1:0"
 
@@ -39,6 +53,18 @@ def _parse_int(name: str, default: int) -> int:
         raise ConfigurationError(f"Environment variable {name} must be an integer, got {raw!r}.") from exc
 
 
+def _parse_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    lowered = raw.strip().lower()
+    if lowered in {"1", "true", "yes", "on"}:
+        return True
+    if lowered in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigurationError(f"Environment variable {name} must be a boolean, got {raw!r}.")
+
+
 @dataclass(frozen=True)
 class PipelineConfig:
     """Configuration for transcription, vision, alignment, and interpretation."""
@@ -52,6 +78,12 @@ class PipelineConfig:
     language_code: str = "en-US"
     transcribe_poll_interval_seconds: float = 2.0
     transcribe_timeout_seconds: float = 120.0
+    # Local faster-whisper options (used when transcribe_provider == "faster_whisper")
+    whisper_model_size: str = DEFAULT_WHISPER_MODEL_SIZE
+    whisper_device: str = DEFAULT_WHISPER_DEVICE
+    whisper_compute_type: str = DEFAULT_WHISPER_COMPUTE_TYPE
+    whisper_allow_download: bool = False
+    whisper_download_root: str | None = None
 
     # Vision sampling options
     vision_sample_interval_seconds: float = 2.0
@@ -74,6 +106,15 @@ class PipelineConfig:
                 f"Invalid transcribe_provider: {self.transcribe_provider!r}. "
                 f"Expected one of {sorted(_VALID_TRANSCRIBE_PROVIDERS)}."
             )
+        if self.whisper_model_size not in _VALID_WHISPER_MODEL_SIZES:
+            raise ConfigurationError(
+                f"Invalid whisper_model_size: {self.whisper_model_size!r}. "
+                f"Expected one of {sorted(_VALID_WHISPER_MODEL_SIZES)}."
+            )
+        if not self.whisper_device.strip():
+            raise ConfigurationError("whisper_device must be non-empty (e.g. 'cpu').")
+        if not self.whisper_compute_type.strip():
+            raise ConfigurationError("whisper_compute_type must be non-empty (e.g. 'int8').")
         if self.vision_provider not in _VALID_VISION_PROVIDERS:
             raise ConfigurationError(
                 f"Invalid vision_provider: {self.vision_provider!r}. "
@@ -128,6 +169,11 @@ class PipelineConfig:
             language_code=(language_code or settings.transcribe_language_code).strip() or "en-US",
             transcribe_poll_interval_seconds=settings.transcribe_poll_interval_seconds,
             transcribe_timeout_seconds=settings.transcribe_timeout_seconds,
+            whisper_model_size=settings.whisper_model_size.strip().lower() or DEFAULT_WHISPER_MODEL_SIZE,
+            whisper_device=settings.whisper_device.strip().lower() or DEFAULT_WHISPER_DEVICE,
+            whisper_compute_type=settings.whisper_compute_type.strip().lower() or DEFAULT_WHISPER_COMPUTE_TYPE,
+            whisper_allow_download=settings.whisper_allow_download,
+            whisper_download_root=settings.whisper_download_root.strip() or None,
             vision_sample_interval_seconds=settings.frame_sample_interval_seconds,
             max_frames_for_vision=settings.max_frames_for_bedrock,
             alignment_overlap_buffer_seconds=settings.alignment_overlap_buffer_seconds,
@@ -182,6 +228,20 @@ class PipelineConfig:
             transcribe_timeout_seconds=_parse_float(
                 "TRANSCRIBE_TIMEOUT_SECONDS", 120.0
             ),
+            whisper_model_size=(
+                os.getenv("WHISPER_MODEL_SIZE", DEFAULT_WHISPER_MODEL_SIZE).strip().lower()
+                or DEFAULT_WHISPER_MODEL_SIZE
+            ),
+            whisper_device=(
+                os.getenv("WHISPER_DEVICE", DEFAULT_WHISPER_DEVICE).strip().lower()
+                or DEFAULT_WHISPER_DEVICE
+            ),
+            whisper_compute_type=(
+                os.getenv("WHISPER_COMPUTE_TYPE", DEFAULT_WHISPER_COMPUTE_TYPE).strip().lower()
+                or DEFAULT_WHISPER_COMPUTE_TYPE
+            ),
+            whisper_allow_download=_parse_bool("WHISPER_ALLOW_DOWNLOAD", False),
+            whisper_download_root=os.getenv("WHISPER_DOWNLOAD_ROOT", "").strip() or None,
             vision_sample_interval_seconds=_parse_float(
                 "FRAME_SAMPLE_INTERVAL_SECONDS", 2.0
             ),
